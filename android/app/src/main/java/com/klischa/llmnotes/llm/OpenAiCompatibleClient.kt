@@ -1,5 +1,6 @@
 package com.klischa.llmnotes.llm
 
+import com.klischa.llmnotes.agent.ToolDefinition
 import com.klischa.llmnotes.api.ApiChatMessage
 import com.klischa.llmnotes.api.LLMProviderType
 import com.klischa.llmnotes.api.OpenCodeClient
@@ -24,7 +25,8 @@ class OpenAiCompatibleClient(
 
     override val capabilities: ModelCapabilities = ModelCapabilities(
         isLocal = false,
-        supportsNativeToolCalls = true,
+        // Нативный Anthropic Messages API пока не парсит tool_use — текстовый протокол.
+        supportsNativeToolCalls = !provider.isAnthropicNative,
         supportsLengthContinuation = true,
         summarizeOnStepLimit = true,
         supportsVision = provider.supportsVision,
@@ -38,6 +40,7 @@ class OpenAiCompatibleClient(
 
     override suspend fun stream(
         messages: List<ApiChatMessage>,
+        tools: List<ToolDefinition>,
         onToken: (String) -> Unit,
         isCancelled: () -> Boolean
     ): ModelStreamResult {
@@ -50,6 +53,7 @@ class OpenAiCompatibleClient(
             temperature = temperature,
             customBaseUrl = customBaseUrl,
             thinkingEnabled = thinkingEnabled,
+            tools = if (capabilities.supportsNativeToolCalls) tools else emptyList(),
             onToken = onToken,
             isCancelled = isCancelled
         )

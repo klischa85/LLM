@@ -11,6 +11,7 @@ import android.util.Log
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.klischa.llmnotes.AgentTools
+import com.klischa.llmnotes.agent.TextToolProtocol
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -768,6 +769,7 @@ class DeepSeekWebController(private val appContext: Context) {
         var callsUsed = 0
         var lastAnswer: String? = runCatching { readLastAnswer(web) }.getOrNull()
         var finalText = ""
+        var parseRetryUsed = false
 
         val firstMessage = if (systemPrefix.isBlank()) userPrompt
                            else systemPrefix.trimEnd() + "\n\n" + userPrompt
@@ -801,8 +803,25 @@ class DeepSeekWebController(private val appContext: Context) {
             }
             lastAnswer = answer
 
-            val extraction = AgentTools.extractToolCallsDetailed(answer)
-            val allowed = extraction.calls.filter { it.tool in policy.enabledTools }
+            // Строгий текстовый протокол (Этап 2): один ретрай при ошибке парсинга.
+            val parsed = TextToolProtocol.parse(answer, allowedTools = policy.enabledTools)
+            if (parsed is TextToolProtocol.TextToolParseResult.Malformed && !parseRetryUsed) {
+                parseRetryUsed = true
+                onStatus("Агент исправляет формат команды...")
+                val retryReport = sendMessageChecked(web, TextToolProtocol.retryPrompt(parsed.reason))
+                if (!retryReport.ok) {
+                    return ToolLoopOutcome(
+                        finalText = finalText,
+                        iterations = iteration,
+                        calls = callsUsed,
+                        failed = true,
+                        failReason = retryReport.reason
+                    )
+                }
+                continue
+            }
+            val allowed = (parsed as? TextToolProtocol.TextToolParseResult.Success)
+                ?.calls?.filter { it.tool in policy.enabledTools }.orEmpty()
 
             if (allowed.isEmpty()) {
                 // нет вызовов — это финальный ответ

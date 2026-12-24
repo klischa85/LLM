@@ -2,6 +2,7 @@ package com.klischa.llmnotes.api
 
 import android.util.Log
 import com.klischa.llmnotes.AgentToolCall
+import com.klischa.llmnotes.agent.ToolDefinition
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -669,6 +670,7 @@ object OpenCodeClient {
         temperature: Float = 0.7f,
         customBaseUrl: String = "",
         thinkingEnabled: Boolean = true,
+        tools: List<ToolDefinition> = emptyList(),
         onToken: (String) -> Unit,
         isCancelled: () -> Boolean
     ): StreamCompletionResult {
@@ -698,6 +700,7 @@ object OpenCodeClient {
             includeImages = allowVision,
             thinkingEnabled = thinkingEnabled,
             includeThinkingControlParam = true,
+            tools = tools,
             onToken = onToken,
             isCancelled = isCancelled
         )
@@ -705,6 +708,7 @@ object OpenCodeClient {
 
     private class VisionNotSupportedException(message: String) : Exception(message)
     private class ThinkingParamNotSupportedException(message: String) : Exception(message)
+    private class ToolsNotSupportedException(message: String) : Exception(message)
 
     private fun executeOpenAiWithFallbacks(
         provider: LLMProviderType,
@@ -716,6 +720,7 @@ object OpenCodeClient {
         includeImages: Boolean,
         thinkingEnabled: Boolean,
         includeThinkingControlParam: Boolean,
+        tools: List<ToolDefinition> = emptyList(),
         onToken: (String) -> Unit,
         isCancelled: () -> Boolean
     ): StreamCompletionResult {
@@ -730,6 +735,7 @@ object OpenCodeClient {
                 includeImages = includeImages,
                 thinkingEnabled = thinkingEnabled,
                 includeThinkingControlParam = includeThinkingControlParam,
+                tools = tools,
                 onToken = onToken,
                 isCancelled = isCancelled
             )
@@ -745,6 +751,7 @@ object OpenCodeClient {
                 includeImages = false,
                 thinkingEnabled = thinkingEnabled,
                 includeThinkingControlParam = includeThinkingControlParam,
+                tools = tools,
                 onToken = onToken,
                 isCancelled = isCancelled
             )
@@ -760,6 +767,24 @@ object OpenCodeClient {
                 includeImages = includeImages,
                 thinkingEnabled = thinkingEnabled,
                 includeThinkingControlParam = false,
+                tools = tools,
+                onToken = onToken,
+                isCancelled = isCancelled
+            )
+        } catch (e: ToolsNotSupportedException) {
+            // Шлюз не отдаёт нативный tool calling — текстовый <tool_call> остаётся рабочим путём.
+            Log.w(TAG, "Провайдер ${provider.displayName} не принял tools (${e.message}). Повтор без tools.")
+            executeOpenAiStreamRequest(
+                provider = provider,
+                apiKey = apiKey,
+                model = model,
+                messages = messages,
+                temperature = temperature,
+                customBaseUrl = customBaseUrl,
+                includeImages = includeImages,
+                thinkingEnabled = thinkingEnabled,
+                includeThinkingControlParam = includeThinkingControlParam,
+                tools = emptyList(),
                 onToken = onToken,
                 isCancelled = isCancelled
             )
@@ -776,6 +801,7 @@ object OpenCodeClient {
         includeImages: Boolean,
         thinkingEnabled: Boolean,
         includeThinkingControlParam: Boolean,
+        tools: List<ToolDefinition> = emptyList(),
         onToken: (String) -> Unit,
         isCancelled: () -> Boolean
     ): StreamCompletionResult {
@@ -860,6 +886,10 @@ object OpenCodeClient {
                     })
                 }
                 put("messages", msgsArr)
+                if (tools.isNotEmpty()) {
+                    put("tools", com.klischa.llmnotes.agent.ToolRegistry.toOpenAiTools(tools))
+                    put("tool_choice", "auto")
+                }
             }
 
             conn.outputStream.use { os ->
@@ -879,6 +909,13 @@ object OpenCodeClient {
                         low.contains("invalid")
                     ) {
                         throw ThinkingParamNotSupportedException(cleanErr)
+                    }
+                }
+
+                if (tools.isNotEmpty() && responseCode in listOf(400, 422)) {
+                    val low = cleanErr.lowercase(Locale.US)
+                    if (low.contains("tool")) {
+                        throw ToolsNotSupportedException(cleanErr)
                     }
                 }
 
@@ -961,7 +998,13 @@ object OpenCodeClient {
                                     val tcIdx = tcObj.optInt("index", ti)
                                     val fn = tcObj.optJSONObject("function")
                                     val fnName = fn?.optString("name", "").orEmpty()
-                                    val fnArgs = fn?.optString("arguments", "").orEmpty()
+                                    val fnArgs = when {
+                                        fn?.has("arguments") == true &&
+                                            !fn.isNull("arguments") &&
+                                            fn.opt("arguments") is JSONObject ->
+                                            fn.optJSONObject("arguments")?.toString().orEmpty()
+                                        else -> fn?.optString("arguments", "").orEmpty()
+                                    }
                                     if (fnName.isNotEmpty()) {
                                         nativeToolNames.getOrPut(tcIdx) { StringBuilder() }.append(fnName)
                                     }

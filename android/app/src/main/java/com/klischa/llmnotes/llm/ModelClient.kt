@@ -1,6 +1,7 @@
 package com.klischa.llmnotes.llm
 
 import com.klischa.llmnotes.AgentToolCall
+import com.klischa.llmnotes.agent.ToolDefinition
 import com.klischa.llmnotes.api.ApiChatMessage
 
 /**
@@ -20,10 +21,13 @@ interface ModelClient {
     /**
      * Потоково генерирует один шаг по [messages]. Каждый кусок текста передаётся
      * в [onToken] по мере прихода; [isCancelled] опрашивается клиентом при
-     * получении кусков и перед отправкой запроса.
+     * получении кусков и перед отправкой запроса. [tools] — нативные инструменты
+     * для поддерживающих их клиентов; локальная модель и текстовый протокол
+     * получают пустой список.
      */
     suspend fun stream(
         messages: List<ApiChatMessage>,
+        tools: List<ToolDefinition> = emptyList(),
         onToken: (String) -> Unit,
         isCancelled: () -> Boolean
     ): ModelStreamResult

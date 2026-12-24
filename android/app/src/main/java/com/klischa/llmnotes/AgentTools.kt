@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaScannerConnection
 import android.os.Environment
 import android.util.Log
+import com.klischa.llmnotes.agent.ToolRegistry
 import com.klischa.llmnotes.browser.AgentBrowserEngine
 import com.klischa.llmnotes.browser.BrowserSearchEngine
 import org.json.JSONObject
@@ -146,49 +147,9 @@ object AgentTools {
 {"tool": "имя_инструмента", "args": { ... }}
 </tool_call>
 
-Доступные инструменты (файлы и Termux):
-1. list_dir — список файлов и папок:
-   args: {"path": "/sdcard/Download", "recursive": false, "max_entries": 100}
-2. read_file — чтение файла (текст с нумерацией строк, а также PDF/DOCX/XLSX/ZIP/изображения):
-   args: {"path": "/sdcard/Documents/note.txt", "offset": 1, "limit": 200}
-3. search_files — поиск файлов по имени и (опционально) по содержимому:
-   args: {"path": "/sdcard/Documents", "query": "отчет", "content_search": false}
-4. file_info — размер, дата изменения, тип файла:
-   args: {"path": "/sdcard/Download/file.txt"}
-5. mkdir — создать папку (включая вложенные):
-   args: {"path": "/sdcard/Documents/MyProject"}
-6. write_file — создать новый файл или перезаписать существующий:
-   args: {"path": "/sdcard/Documents/hello.txt", "content": "Текст файла"}
-7. edit_file — точечная замена фрагмента внутри существующего файла:
-   args: {"path": "/sdcard/Documents/hello.txt", "old_text": "старый текст", "new_text": "новый текст", "replace_all": false}
-8. move_file — переименовать или переместить файл/папку:
-   args: {"source": "/sdcard/Download/a.txt", "destination": "/sdcard/Documents/a.txt"}
-9. delete_file — удалить файл или папку:
-   args: {"path": "/sdcard/Download/temp.txt", "recursive": false}
-10. run_termux — выполнить команду bash/python/git/cli в Termux (возвращает exitCode, stdout, stderr):
-   args: {"command": "python3 --version && ls -la", "workdir": "/storage/emulated/0", "timeout_sec": 35}
+${ToolRegistry.promptSection()}
 
-Доступные инструменты (встроенный интерактивный браузер):
-11. browser_search — поиск в интернете (DuckDuckGo / Google / Яндекс):
-   args: {"query": "поисковый запрос", "engine": "${searchEngine.id}", "max_results": 8}
-12. browser_open — открыть веб-страницу в браузере (рендерит JS и сразу возвращает текст и пронумерованные элементы [1..N]):
-   args: {"url": "https://example.com", "wait_ms": 1400}
-13. browser_read — перечитать текст и список интерактивных элементов [1..N] текущей открытой страницы:
-   args: {"max_chars": 8000, "include_elements": true}
-14. browser_click — нажать на ссылку/кнопку по element_id (из browser_open/browser_read), CSS-селектору или тексту:
-   args: {"element_id": 5} (или {"text": "Подробнее"} или {"selector": "button.next"})
-15. browser_type — ввести текст в поле ввода и опционально нажать Enter:
-   args: {"element_id": 2, "text": "запрос", "press_enter": true, "clear": true}
-16. browser_scroll — прокрутить страницу ("down", "up", "top", "bottom"):
-   args: {"direction": "down", "amount": 700}
-17. browser_back — навигация по истории браузера ("back", "forward", "reload"):
-   args: {"action": "back"}
-18. browser_screenshot — снять скриншот открытой веб-страницы (Vision-модель увидит изображение; опционально сохранить в Download):
-   args: {"save_to_downloads": false}
-19. browser_eval_js — выполнить JavaScript в контексте текущей открытой страницы:
-   args: {"script": "return document.title;"}
-
-Правила работы агента:
+        Правила работы агента:
 - Если пользователь просит найти информацию в интернете, открыть сайт, проверить новости/цены/документацию или выполнить действие на сайте — СРАЗУ используй инструменты browser_search / browser_open / browser_click / browser_type / browser_read, а не отвечай «у меня нет доступа в интернет».
 - После browser_open и browser_click сразу возвращаются текст и пронумерованные элементы [1..N] — используй их element_id для точных кликов и ввода.
 - Если сайт требует вход в аккаунт или капчу, сообщи пользователю, что он может нажать «🌐 Браузер» в приложении, пройти проверку вручную, и затем продолжить.
@@ -639,11 +600,8 @@ object AgentTools {
         }
         if (mode == AgentConfirmationMode.AUTO) return false
 
-        val isReadOnly = call.tool in setOf(
-            "list_dir", "read_file", "search_files", "file_info",
-            "browser_search", "browser_open", "browser_read", "browser_scroll", "browser_back", "browser_screenshot"
-        )
-        if (isReadOnly) return false
+        // Класс риска берётся из реестра инструментов (единственный источник правды).
+        if (ToolRegistry.riskOf(call.tool) == ToolRisk.READ_ONLY) return false
 
         if (mode == AgentConfirmationMode.CONFIRM_ALL) return true
 

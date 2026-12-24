@@ -2,6 +2,7 @@ package com.klischa.llmnotes.llm
 
 import com.klischa.llmnotes.LlamaBridge
 import com.klischa.llmnotes.ThoughtParser
+import com.klischa.llmnotes.agent.ToolDefinition
 import com.klischa.llmnotes.api.ApiChatMessage
 
 /**
@@ -34,6 +35,8 @@ class LocalLlamaClient(
 
     override suspend fun stream(
         messages: List<ApiChatMessage>,
+        // Нативные tools локальная модель не поддерживает: только текстовый <tool_call>.
+        @Suppress("UNUSED_PARAMETER") tools: List<ToolDefinition>,
         onToken: (String) -> Unit,
         isCancelled: () -> Boolean
     ): ModelStreamResult {

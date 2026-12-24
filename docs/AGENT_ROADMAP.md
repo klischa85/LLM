@@ -3,8 +3,8 @@
 Документ фиксирует план рефакторинга: превратить приложение из чата с инструментами
 в полноценный агент в духе OpenCode.
 
-**Статус:** Этап 1 выполнен в ветке `arena/4a55fab9-llm` (CI зелёный: подписанный
-release APK собран, run 51671722542); следующий — Этап 2 (нормальный tool calling).
+**Статус:** Этап 2 выполнен в ветке `arena/4a55fab9-llm` (ожидает зелёного CI);
+следующий — Этап 3 (состояние сессии и todo).
 
 ## 1. Главный вывод
 
@@ -138,3 +138,23 @@ _Критерий: APK собирается в CI, чат работает ка�
 - `DeepSeekWebClient` сознательно не создан: веб-чат — не messages-транспорт
   (скрейп WebView + свой `DeepSeekWebController.runToolLoop`), фабрика на него
   бросает `IllegalStateException`, путь через `startHiddenWebExchange` не тронут.
+
+
+### Этап 2 — нормальный tool calling (ветка `arena/4a55fab9-llm`)
+
+- `agent/ToolRegistry.kt`: все 20 инструментов описывают себя — имя, описание,
+  JSON Schema параметров, класс риска (`ToolRisk`). Список в системном промпте
+  генерируется из реестра (`buildAgentSystemPrompt` больше не хранит дубль),
+  `needsConfirmation` берёт read-only классификацию из реестра.
+- `ModelClient.stream` получил параметр `tools`. `OpenCodeClient` теперь
+  отправляет `tools` + `tool_choice: "auto"` (парсинг `tool_calls` уже был),
+  пробрасывает их через Vision/Thinking fallback и откатывается без `tools`
+  при 400 про tools — текстовый `<tool_call>` остаётся резервным путём.
+  Нативные `tool_calls` в движке теперь авторитетны (текст — fallback).
+  Anthropic Messages API пока без нативных tools (нет парсинга `tool_use`
+  и `tool_result` history): `supportsNativeToolCalls = false` для него.
+- `DEEPSEEK_WEB`: новый `agent/TextToolProtocol.kt` на kotlinx.serialization —
+  строгий парсинг `<tool_call>` (валидный JSON `{"tool", "args"}`, имя только
+  из разрешённых). `DeepSeekWebController.runToolLoop` делает один ретрай с
+  сообщением-исправлением при ошибке парсинга, затем как раньше отдаёт текст.
+- Добавлены плагин и зависимость `kotlinx-serialization-json:1.7.3`.

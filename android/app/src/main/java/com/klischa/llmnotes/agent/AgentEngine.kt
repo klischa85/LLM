@@ -102,6 +102,15 @@ object AgentEngine {
         sink: AgentEventSink
     ): AgentRunResult {
         session.initHistory(initialHistory)
+        // Нативные tools — только клиентам, которые их поддерживают; остальные
+        // (локальная модель, Anthropic) работают по текстовому протоколу.
+        val tools: List<ToolDefinition> = if (config.agentEnabled && !config.planOnlyMode &&
+            config.supportsNativeToolCalls
+        ) {
+            ToolRegistry.all
+        } else {
+            emptyList()
+        }
         val startTime = System.currentTimeMillis()
         var totalTokens = 0
         var finalStepText = ""
@@ -131,6 +140,7 @@ object AgentEngine {
             // onToken передаётся явно: trailing lambda привязалась бы к isCancelled.
             val outcome = modelClient.stream(
                 messages = session.history(),
+                tools = tools,
                 onToken = { tokenPiece ->
                     if (!isCancelled()) {
                         totalTokens++
@@ -156,10 +166,12 @@ object AgentEngine {
             } else {
                 com.klischa.llmnotes.ToolCallExtraction(emptyList())
             }
+            // Нативные tool_calls авторитетны (их прислал провайдер); текстовый
+            // <tool_call> — резервный путь для моделей, которые их не вернули.
             val toolCalls = when {
-                extraction.calls.isNotEmpty() -> extraction.calls
                 config.supportsNativeToolCalls && !isCancelled() &&
                     outcome.nativeToolCalls.isNotEmpty() -> outcome.nativeToolCalls
+                extraction.calls.isNotEmpty() -> extraction.calls
                 else -> emptyList()
             }
 
@@ -213,6 +225,7 @@ object AgentEngine {
                 val summaryBuilder = StringBuilder()
                 modelClient.stream(
                     messages = session.history(),
+                    tools = emptyList(),
                     onToken = { piece ->
                         if (!isCancelled()) {
                             totalTokens++
