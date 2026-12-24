@@ -127,19 +127,19 @@ jobs:
         run: |
           set -o pipefail
           ./gradlew :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+          GRADLE_EXIT=$?
           cp build.log /tmp/build.log
+          exit $GRADLE_EXIT
 
       - name: Publish build log to ci-debug-log branch (temporary)
         if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          git config user.name "ci-debug"
-          git config user.email "ci-debug@users.noreply.github.com"
-          cp /tmp/build.log ./debug-build.log
-          git checkout --orphan ci-debug-log
-          git rm -rf . --quiet 2>/dev/null || true
-          git add debug-build.log
-          git commit -m "debug build log for ${GITHUB_SHA}"
-          git push -f origin ci-debug-log
+          gh api -X PUT "repos/${GITHUB_REPOSITORY}/contents/debug-build.log" \
+            -f message="debug build log ${GITHUB_SHA}" \
+            -f content="$(base64 -w0 /tmp/build.log)" \
+            -f branch="ci-debug-log"
 
       - name: Verify APK certificate and prepare artifact
         run: |
