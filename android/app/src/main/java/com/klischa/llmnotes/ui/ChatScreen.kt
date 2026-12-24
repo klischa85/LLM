@@ -986,7 +986,7 @@ fun ProviderSettingsDialog(
 ) {
     val context = LocalContext.current
     val provider = uiState.providerType
-    val allProviders = remember { LLMProviderType.values().toList() }
+    val allProviders = remember { LLMProviderType.values().filter { it != LLMProviderType.LOCAL_GGUF } }
     val freeProviders = remember { allProviders.filter { it.hasFreeTier } }
 
     var showOnlyFree by remember { mutableStateOf(provider.hasFreeTier) }

@@ -1,0 +1,130 @@
+name: Build signed Android APK
+
+on:
+  push:
+    branches:
+      - agent-refactor
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-signed:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK, NDK, and CMake
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager \
+            'platforms;android-34' \
+            'build-tools;34.0.0' \
+            'ndk;26.1.10909125' \
+            'cmake;3.22.1'
+          echo "sdk.dir=${ANDROID_HOME}" > android/local.properties
+
+      - name: Clone and patch llama.cpp
+        run: |
+          set -euo pipefail
+          test ! -e android/app/src/main/cpp/llama_cpp
+          git clone --depth 1 --branch b3600 \
+            https://github.com/ggerganov/llama.cpp.git \
+            android/app/src/main/cpp/llama_cpp
+          python3 scripts/patch_llama_cpp.py android/app/src/main/cpp/llama_cpp
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.6'
+          cache-disabled: true
+
+      - name: Decode and verify the existing release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for value in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!value}" ]; then
+              echo "::error::Missing required signing secret: $value"
+              exit 1
+            fi
+          done
+
+          KEYSTORE_PATH="${RUNNER_TEMP}/llmnotes-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+
+          KEYSTORE_CERT_SHA256=$(keytool -list -v \
+            -keystore "$KEYSTORE_PATH" \
+            -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+            -alias "$ANDROID_KEY_ALIAS" \
+            | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' \
+            | head -n 1 | tr -d ':[:space:]' | tr '[:lower:]' '[:upper:]')
+
+          EXPECTED_RELEASE_CERT_SHA256="D4D59C539AE69972AFBA5327CDA0F50145606AA0D35CC6DCCB7A820C79DE0883"
+          if [ "$KEYSTORE_CERT_SHA256" != "$EXPECTED_RELEASE_CERT_SHA256" ]; then
+            echo '::error::The configured keystore is not the previously published release certificate.'
+            exit 1
+          fi
+
+          {
+            echo "ANDROID_KEYSTORE_FILE=$KEYSTORE_PATH"
+            echo "ANDROID_KEYSTORE_CERT_SHA256=$KEYSTORE_CERT_SHA256"
+          } >> "$GITHUB_ENV"
+
+      - name: Build signed release APK
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_FILE: ${{ env.ANDROID_KEYSTORE_FILE }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Verify APK certificate and prepare artifact
+        run: |
+          set -euo pipefail
+          APK=$(find android/app/build/outputs/apk/release -type f -name '*.apk' | head -n 1)
+          test -n "$APK"
+          APKSIGNER="${ANDROID_HOME}/build-tools/34.0.0/apksigner"
+          CERT_OUT=$("$APKSIGNER" verify --print-certs "$APK")
+          printf '%s\n' "$CERT_OUT"
+          APK_CERT_SHA256=$(printf '%s\n' "$CERT_OUT" \
+            | sed -n 's/.*certificate SHA-256 digest:[[:space:]]*//p' \
+            | head -n 1 | tr -d ':[:space:]' | tr '[:lower:]' '[:upper:]')
+          if [ "$APK_CERT_SHA256" != "$ANDROID_KEYSTORE_CERT_SHA256" ]; then
+            echo '::error::APK certificate does not match the existing release certificate.'
+            exit 1
+          fi
+          mkdir -p release-dist
+          cp "$APK" release-dist/LLMNotes-${GITHUB_SHA}.apk
+          sha256sum release-dist/LLMNotes-${GITHUB_SHA}.apk > release-dist/LLMNotes-${GITHUB_SHA}.apk.sha256
+
+      - name: Upload signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LLMNotes-signed-${{ github.sha }}
+          path: release-dist/
+          if-no-files-found: error
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/llmnotes-release.jks"

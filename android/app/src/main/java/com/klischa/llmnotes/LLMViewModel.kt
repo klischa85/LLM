@@ -97,7 +97,7 @@ data class UiState(
     val messages: List<ChatMessage> = emptyList(),
     val currentChatId: String = "",
     val chatSessions: List<com.klischa.llmnotes.data.ChatSession> = emptyList(),
-    val providerType: LLMProviderType = LLMProviderType.LOCAL_GGUF,
+    val providerType: LLMProviderType = LLMProviderType.OPENROUTER,
     // Только замаскированные отпечатки сохранённых ключей (открытые ключи НИКОГДА не хранятся в UiState)
     val savedKeyMasks: Map<LLMProviderType, String> = emptyMap(),
     val customBaseUrl: String = "",
@@ -230,67 +230,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun tryAutoLoadLastModel() {
-        // Не тратим RAM на локальную GGUF-модель, если активен облачный API-провайдер
-        if (_uiState.value.providerType != LLMProviderType.LOCAL_GGUF) return
-        if (_uiState.value.isModelLoaded || _uiState.value.isLoadingModel) return
-
-        val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val autoLoad = prefs.getBoolean(PREF_AUTO_LOAD_ENABLED, true)
-        if (!autoLoad) return
-
-        val lastPath = prefs.getString(PREF_LAST_MODEL_PATH, null)
-        val lastUriStr = prefs.getString(PREF_LAST_MODEL_URI, null)
-        val lastName = prefs.getString(PREF_LAST_MODEL_NAME, "модели") ?: "модели"
-
-        // Приоритет 1: сохраненный прямой путь к файлу (например /sdcard/Download/...)
-        if (!lastPath.isNullOrBlank()) {
-            val file = File(lastPath)
-            if (file.exists() && file.canRead() && file.length() > 0) {
-                Log.i(TAG, "Автозагрузка сохраненной модели по пути: $lastPath")
-                _uiState.update {
-                    it.copy(
-                        isLoadingModel = true,
-                        statusMessage = "Автозагрузка модели ($lastName)..."
-                    )
-                }
-                loadModel(lastPath)
-                return
-            }
-        }
-
-        // Приоритет 2: сохраненный URI SAF
-        if (!lastUriStr.isNullOrBlank()) {
-            try {
-                val uri = Uri.parse(lastUriStr)
-                Log.i(TAG, "Автозагрузка сохраненной модели по URI: $lastUriStr")
-                _uiState.update {
-                    it.copy(
-                        isLoadingModel = true,
-                        statusMessage = "Автозагрузка модели ($lastName)..."
-                    )
-                }
-                loadModelUri(uri)
-                return
-            } catch (e: Exception) {
-                Log.w(TAG, "Не удалось выполнить автозагрузку по URI: ${e.message}")
-            }
-        }
-
-        // Приоритет 3: поиск во внутренней папке models
-        val modelsDir = File(getApplication<Application>().filesDir, "models")
-        if (modelsDir.exists()) {
-            val cachedFile = modelsDir.listFiles()?.firstOrNull { it.extension.lowercase() == "gguf" && it.length() > 0 }
-            if (cachedFile != null) {
-                Log.i(TAG, "Автозагрузка модели из внутренней папки models: ${cachedFile.absolutePath}")
-                _uiState.update {
-                    it.copy(
-                        isLoadingModel = true,
-                        statusMessage = "Автозагрузка модели (${cachedFile.name})..."
-                    )
-                }
-                loadModel(cachedFile.absolutePath)
-            }
-        }
+        // Локальные GGUF-модели отключены; приложение использует удалённых провайдеров.
+        return
     }
 
     init {
@@ -344,11 +285,13 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val keyMasks = SecureKeyStore.getAllKeyMasks(app)
 
         val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val providerStr = prefs.getString(PREF_PROVIDER_TYPE, LLMProviderType.LOCAL_GGUF.name)
+        val providerStr = prefs.getString(PREF_PROVIDER_TYPE, LLMProviderType.OPENROUTER.name)
         val provider = try {
             LLMProviderType.valueOf(providerStr ?: "")
+                .takeUnless { it == LLMProviderType.LOCAL_GGUF }
+                ?: LLMProviderType.OPENROUTER
         } catch (_: Exception) {
-            LLMProviderType.LOCAL_GGUF
+            LLMProviderType.OPENROUTER
         }
         val customBaseUrl = prefs.getString(PREF_CUSTOM_BASE_URL, "") ?: ""
         val thinkingEnabled = prefs.getBoolean(PREF_THINKING_ENABLED, true)

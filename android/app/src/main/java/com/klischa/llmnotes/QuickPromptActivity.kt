@@ -134,8 +134,14 @@ fun QuickPromptDialogContent(
 
     // Чтение настроек провайдера из SharedPreferences и зашифрованного SecureKeyStore
     val prefs = remember { context.getSharedPreferences("llm_app_prefs", Context.MODE_PRIVATE) }
-    val providerStr = prefs.getString("provider_type", LLMProviderType.LOCAL_GGUF.name)
-    val provider = try { LLMProviderType.valueOf(providerStr ?: "") } catch (_: Exception) { LLMProviderType.LOCAL_GGUF }
+    val providerStr = prefs.getString("provider_type", LLMProviderType.OPENROUTER.name)
+    val provider = try {
+        LLMProviderType.valueOf(providerStr ?: "")
+            .takeUnless { it == LLMProviderType.LOCAL_GGUF }
+            ?: LLMProviderType.OPENROUTER
+    } catch (_: Exception) {
+        LLMProviderType.OPENROUTER
+    }
     val customBaseUrl = prefs.getString("custom_openai_base_url", "") ?: ""
     val thinkingEnabled = prefs.getBoolean("thinking_enabled", true)
 
