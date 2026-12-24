@@ -29,13 +29,30 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          command -v sdkmanager
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager \
+
+          : "${ANDROID_HOME:?ANDROID_HOME is not set}"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo '::error::sdkmanager was not found'
+            find "${ANDROID_HOME}" -maxdepth 5 -type f -name sdkmanager -print
+            exit 1
+          fi
+
+          echo "Using sdkmanager: $SDKMANAGER"
+          "$SDKMANAGER" --sdk_root="${ANDROID_HOME}" --version
+          yes | "$SDKMANAGER" --sdk_root="${ANDROID_HOME}" --licenses
+          "$SDKMANAGER" --sdk_root="${ANDROID_HOME}" \
+            'platform-tools' \
             'platforms;android-34' \
             'build-tools;34.0.0' \
             'ndk;26.1.10909125' \
             'cmake;3.22.1'
+
+          test -d "${ANDROID_HOME}/ndk/26.1.10909125"
+          test -d "${ANDROID_HOME}/cmake/3.22.1"
 
       - name: Configure Android SDK path
         run: echo "sdk.dir=${ANDROID_HOME}" > android/local.properties
