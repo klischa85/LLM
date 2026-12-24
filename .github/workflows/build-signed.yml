@@ -25,15 +25,17 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          accept-android-sdk-licenses: true
-          packages: |-
-            platforms;android-34
-            build-tools;34.0.0
-            ndk;26.1.10909125
-            cmake;3.22.1
+      - name: Install Android SDK components
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v sdkmanager
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager \
+            'platforms;android-34' \
+            'build-tools;34.0.0' \
+            'ndk;26.1.10909125' \
+            'cmake;3.22.1'
 
       - name: Configure Android SDK path
         run: echo "sdk.dir=${ANDROID_HOME}" > android/local.properties
