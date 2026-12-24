@@ -9,6 +9,15 @@ import android.provider.OpenableColumns
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.klischa.llmnotes.agent.AgentEngine
+import com.klischa.llmnotes.agent.AgentEngineConfig
+import com.klischa.llmnotes.agent.AgentEventSink
+import com.klischa.llmnotes.agent.AgentSession
+import com.klischa.llmnotes.agent.AgentStepSource
+import com.klischa.llmnotes.agent.AgentToolBatchResult
+import com.klischa.llmnotes.agent.AgentToolExecutor
+import com.klischa.llmnotes.agent.LocalStepSource
+import com.klischa.llmnotes.agent.OpenAiStepSource
 import com.klischa.llmnotes.api.ApiChatMessage
 import com.klischa.llmnotes.api.LLMProviderType
 import com.klischa.llmnotes.api.OpenCodeClient
@@ -1729,8 +1738,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
             // Собираем историю диалога (последние 10 сообщений; для локального GGUF — 6 для экономии контекста)
             val historyForPrompt = previousMessages.takeLast(if (isLocal) 6 else 10)
-            val rolesList = mutableListOf<String>()
-            val contentsList = mutableListOf<String>()
+            val initialHistory = mutableListOf<ApiChatMessage>()
 
             // 1. Системный промпт + активные скиллы + телеметрия устройства + инструкции агента + директива размышлений
             val resolvedSkills = SkillManager.resolveSkillsForPrompt(
@@ -1787,21 +1795,18 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 .joinToString("\n\n")
 
             if (effectiveSysPrompt.isNotBlank()) {
-                rolesList.add("system")
-                contentsList.add(effectiveSysPrompt)
+                initialHistory.add(ApiChatMessage("system", effectiveSysPrompt))
             }
 
             // 2. История предыдущих реплик (очищаем <think> и <agent_steps*> для экономии контекста и совместимости с DeepSeek R1 / Qwen3)
             for (msg in historyForPrompt) {
                 if (msg.role == MessageRole.USER) {
-                    rolesList.add("user")
-                    contentsList.add(msg.text)
+                    initialHistory.add(ApiChatMessage("user", msg.text))
                 } else if (msg.role == MessageRole.ASSISTANT && msg.text.isNotBlank()) {
                     val parsed = ThoughtParser.parse(msg.text, isStreaming = false)
                     val cleanText = parsed.answerText.trim()
                     if (cleanText.isNotBlank()) {
-                        rolesList.add("assistant")
-                        contentsList.add(cleanText)
+                        initialHistory.add(ApiChatMessage("assistant", cleanText))
                     }
                 }
             }
@@ -1826,520 +1831,221 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             currentImageDataUrls.addAll(localImages)
             val finalUserPromptForModel = filePrefix + enrichedPrompt
 
-            rolesList.add("user")
-            contentsList.add(finalUserPromptForModel)
+            initialHistory.add(
+                ApiChatMessage(
+                    role = "user",
+                    content = finalUserPromptForModel,
+                    imageDataUrls = currentImageDataUrls
+                )
+            )
 
             val maxSteps = if (agentEnabled) MAX_AGENT_STEPS else 1
-            val agentSteps = mutableListOf<AgentStepLog>()
-            val startTime = System.currentTimeMillis()
-            var totalTokens = 0
-            var finalStepText = ""
-            var accumulatedAnswerParts = StringBuilder()
-
-            // Ветка 1: Внешний облачный API (DeepSeek / OpenRouter / Groq / OpenCode ZEN / GO) с многошаговым самовосстанавливающимся агентным циклом
-            if (!isLocal) {
-                val apiMessages = ArrayList<ApiChatMessage>(rolesList.size)
-                for (i in 0 until rolesList.size) {
-                    val isCurrentUserMsg = (i == rolesList.lastIndex && rolesList[i] == "user")
-                    apiMessages.add(
-                        ApiChatMessage(
-                            role = rolesList[i],
-                            content = contentsList[i],
-                            imageDataUrls = if (isCurrentUserMsg) currentImageDataUrls else emptyList()
-                        )
-                    )
-                }
-
-                var consecutiveRecoveries = 0
-                var lengthContinuationUsed = false
-
-                try {
-                    for (step in 1..maxSteps) {
-                        if (isRemoteCancelled || !isActiveEpoch()) break
-                        val stepBuilder = StringBuilder()
-                        val stepsPrefix = buildStepsPrefix(agentSteps)
-                        val priorContinuationPrefix = if (accumulatedAnswerParts.isNotEmpty()) {
-                            accumulatedAnswerParts.toString() + "\n"
-                        } else ""
-
-                        val streamRes = OpenCodeClient.streamChatCompletions(
-                            provider = activeProvider,
-                            apiKey = activeApiKey,
-                            model = activeRemoteModel,
-                            messages = apiMessages,
-                            conversationId = currentChatId,
-                            temperature = activeTemperature,
-                            customBaseUrl = activeCustomBaseUrl,
-                            thinkingEnabled = activeThinkingEnabled,
-                            onToken = { tokenPiece ->
-                                if (!isRemoteCancelled && isActiveEpoch()) {
-                                    totalTokens++
-                                    stepBuilder.append(tokenPiece)
-                                    val currentStepClean = ThoughtParser.cleanStopTokens(stepBuilder.toString())
-                                    val liveDisplay = stepsPrefix + priorContinuationPrefix + currentStepClean
-                                    val elapsedSec = (System.currentTimeMillis() - startTime) / 1000f
-                                    val speed = if (elapsedSec > 0.05f) totalTokens / elapsedSec else 0.0f
-
-                                    _uiState.update { current ->
-                                        val msgs = current.messages.map { m ->
-                                            if (m.id == assistantMsgId) {
-                                                m.copy(text = liveDisplay, tokensPerSec = speed, isStreaming = true)
-                                            } else {
-                                                m
-                                            }
-                                        }
-                                        current.copy(
-                                            messages = msgs,
-                                            totalTokensGenerated = totalTokens,
-                                            tokensPerSecond = speed,
-                                            generationTimeSeconds = elapsedSec
-                                        )
-                                    }
-                                }
-                            },
-                            isCancelled = { isRemoteCancelled || !isActiveEpoch() }
-                        )
-
-                        if (!isActiveEpoch()) return@launch
-                        val stepRaw = ThoughtParser.cleanStopTokens(stepBuilder.toString())
-                        finalStepText = if (priorContinuationPrefix.isNotEmpty()) {
-                            priorContinuationPrefix + stepRaw
-                        } else {
-                            stepRaw
-                        }
-
-                        val extraction = if (agentEnabled && !activePlanOnlyMode && !isRemoteCancelled) {
-                            AgentTools.extractToolCallsDetailed(stepRaw)
-                        } else {
-                            ToolCallExtraction(emptyList())
-                        }
-                        val toolCalls = when {
-                            extraction.calls.isNotEmpty() -> extraction.calls
-                            agentEnabled && !activePlanOnlyMode && !isRemoteCancelled && streamRes.nativeToolCalls.isNotEmpty() -> streamRes.nativeToolCalls
-                            else -> emptyList()
-                        }
-
-                        if (toolCalls.isNotEmpty()) {
-                            val stepReasoning = ThoughtParser.parse(stepRaw, isStreaming = false).thinkingText.orEmpty()
-                            consecutiveRecoveries = 0
-                            accumulatedAnswerParts = StringBuilder()
-
-                            if (step < maxSteps) {
-                                // Выполняем запрошенные агентом инструменты (с подтверждением опасных действий!)
-                                val batch = executeAgentToolCalls(
-                                    calls = toolCalls,
-                                    confirmMode = activeConfirmMode,
-                                    agentSteps = agentSteps,
-                                    assistantMsgId = assistantMsgId,
-                                    reasoningText = stepReasoning,
-                                    isCancelled = { isRemoteCancelled || !isActiveEpoch() }
-                                )
-                                if (isRemoteCancelled || !isActiveEpoch()) break
-
-                                // ВАЖНО: Передаём в историю ЧИСТЫЙ assistant-ход БЕЗ <think>...</think>,
-                                // иначе DeepSeek-R1 / Qwen3 обрывают рассуждение с </think> или </tool_call>!
-                                apiMessages.add(
-                                    ApiChatMessage(
-                                        "assistant",
-                                        AgentTools.buildAssistantTurnForHistory(stepRaw, toolCalls)
-                                    )
-                                )
-                                val visionImages = if (activeProvider.supportsVision) batch.imageDataUrls else emptyList()
-                                apiMessages.add(
-                                    ApiChatMessage(
-                                        role = "user",
-                                        content = "${batch.observation}\n\nПроанализируй результат и продолжи выполнение задачи (вызови следующий инструмент через <tool_call>, если нужно) или дай итоговый ответ пользователю на русском языке.",
-                                        imageDataUrls = visionImages
-                                    )
-                                )
-                                _uiState.update { it.copy(statusMessage = "Агент анализирует результат (шаг ${step + 1})...") }
-                                continue
-                            } else {
-                                // Достигнут лимит шагов — просим модель подвести аккуратный итог вместо резкого обрыва
-                                apiMessages.add(
-                                    ApiChatMessage(
-                                        "assistant",
-                                        AgentTools.buildAssistantTurnForHistory(stepRaw, toolCalls)
-                                    )
-                                )
-                                apiMessages.add(
-                                    ApiChatMessage(
-                                        "user",
-                                        "Достигнут лимит шагов агента ($maxSteps). Не вызывай больше инструменты — кратко подведи итог выполненных действий и укажи, что осталось сделать, на русском языке."
-                                    )
-                                )
-                                _uiState.update { it.copy(statusMessage = "Агент формирует итог...") }
-                                val summaryBuilder = StringBuilder()
-                                val finalStepsPrefix = buildStepsPrefix(agentSteps)
-                                OpenCodeClient.streamChatCompletions(
-                                    provider = activeProvider,
-                                    apiKey = activeApiKey,
-                                    model = activeRemoteModel,
-                                    messages = apiMessages,
-                                    conversationId = currentChatId,
-                                    temperature = activeTemperature,
-                                    customBaseUrl = activeCustomBaseUrl,
-                                    thinkingEnabled = activeThinkingEnabled,
-                                    onToken = { piece ->
-                                        if (!isRemoteCancelled && isActiveEpoch()) {
-                                            totalTokens++
-                                            summaryBuilder.append(piece)
-                                            val liveDisplay = finalStepsPrefix + ThoughtParser.cleanStopTokens(summaryBuilder.toString())
-                                            val elapsedSec = (System.currentTimeMillis() - startTime) / 1000f
-                                            val speed = if (elapsedSec > 0.05f) totalTokens / elapsedSec else 0.0f
-                                            _uiState.update { current ->
-                                                val msgs = current.messages.map { m ->
-                                                    if (m.id == assistantMsgId) m.copy(text = liveDisplay, tokensPerSec = speed, isStreaming = true) else m
-                                                }
-                                                current.copy(messages = msgs, totalTokensGenerated = totalTokens, tokensPerSecond = speed, generationTimeSeconds = elapsedSec)
-                                            }
-                                        }
-                                    },
-                                    isCancelled = { isRemoteCancelled || !isActiveEpoch() }
-                                )
-                                finalStepText = ThoughtParser.cleanStopTokens(summaryBuilder.toString())
-                                break
-                            }
-                        }
-
-                        // Инструменты не извлечены — проверяем, не произошла ли ложная остановка
-                        // (битый <tool_call>, висячий </tool_call>, пустой ответ после </think> или обрыв по length)
-                        if (agentEnabled && !isRemoteCancelled && step < maxSteps) {
-                            val parsedStep = ThoughtParser.parse(stepRaw, isStreaming = false)
-
-                            if (extraction.hadMalformedAttempt && consecutiveRecoveries < MAX_CONSECUTIVE_RECOVERIES) {
-                                consecutiveRecoveries++
-                                val cleanNote = parsedStep.answerText.take(400).ifBlank { "(некорректный вызов инструмента)" }
-                                apiMessages.add(ApiChatMessage("assistant", cleanNote))
-                                apiMessages.add(
-                                    ApiChatMessage(
-                                        "user",
-                                        "Ошибка разбора <tool_call>: ${extraction.malformedReason ?: "некорректный JSON"}. " +
-                                        "Повтори вызов инструмента в строго валидном JSON внутри <tool_call>{\"tool\": \"имя\", \"args\": {...}}</tool_call> " +
-                                        "(экранируй переносы строк как \\n и кавычки как \\\"). Не пиши лишних тегов."
-                                    )
-                                )
-                                _uiState.update { it.copy(statusMessage = "Агент исправляет формат команды (попытка $consecutiveRecoveries)...") }
-                                continue
-                            }
-
-                            if (parsedStep.answerText.isBlank() && consecutiveRecoveries < MAX_CONSECUTIVE_RECOVERIES) {
-                                consecutiveRecoveries++
-                                val nudge = if (streamRes.finishReason == "length") {
-                                    "Твои рассуждения оборвались по лимиту длины ответа. Сразу вызови нужный инструмент через <tool_call> или кратко ответь пользователю на русском языке."
-                                } else {
-                                    "Ты завершил рассуждение, но не вызвал инструмент и не написал ответ пользователю. " +
-                                    "Если нужно выполнить действие — выведи валидный блок <tool_call>{\"tool\": \"...\", \"args\": {...}}</tool_call>, " +
-                                    "иначе дай понятный итоговый ответ пользователю на русском языке."
-                                }
-                                // Соблюдаем строгое чередование user -> assistant -> user (важно для DeepSeek R1 / Anthropic / Qwen)
-                                apiMessages.add(ApiChatMessage("assistant", "(рассуждение завершено)"))
-                                apiMessages.add(ApiChatMessage("user", nudge))
-                                _uiState.update { it.copy(statusMessage = "Агент продолжает работу после рассуждения...") }
-                                continue
-                            }
-
-                            if (streamRes.finishReason == "length" && parsedStep.answerText.isNotBlank() && !lengthContinuationUsed) {
-                                lengthContinuationUsed = true
-                                accumulatedAnswerParts.append(parsedStep.answerText)
-                                apiMessages.add(ApiChatMessage("assistant", parsedStep.answerText))
-                                apiMessages.add(
-                                    ApiChatMessage(
-                                        "user",
-                                        "Твой ответ оборвался из-за лимита длины. Продолжи строго с того места, где остановился, не повторяя уже написанное."
-                                    )
-                                )
-                                _uiState.update { it.copy(statusMessage = "Агент продолжает обрезанный ответ...") }
-                                continue
-                            }
-                        }
-
-                        break
-                    }
-
-                    if (!isActiveEpoch()) return@launch
-
-                    val totalElapsed = (System.currentTimeMillis() - startTime) / 1000f
-                    val finalSpeed = if (totalElapsed > 0.05f) totalTokens / totalElapsed else 0.0f
-                    val cleanFinalBody = AgentTools.stripToolCallBlocks(finalStepText)
-                    val finalText = buildStepsPrefix(agentSteps) + cleanFinalBody
-                    val wasCancelled = isRemoteCancelled
-
-                    val completedMsg = ChatMessage(
-                        id = assistantMsgId,
-                        role = MessageRole.ASSISTANT,
-                        text = finalText,
-                        tokensPerSec = finalSpeed,
-                        isStreaming = false
-                    )
-                    dbHelper.saveMessage(currentChatId, completedMsg)
-                    val refreshedSessions = dbHelper.getAllSessions()
-
-                    val fileNote = if (loadedLocalFiles.isNotEmpty()) " (файлы: ${loadedLocalFiles.joinToString()})" else ""
-                    val stepsNote = if (agentSteps.isNotEmpty()) " • действий: ${agentSteps.size}" else ""
-                    val doneStatus = if (wasCancelled) {
-                        "Генерация остановлена пользователем"
-                    } else {
-                        "Готово. Токенов: $totalTokens (~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
-                    }
-
-                    _uiState.update { current ->
-                        val msgs = current.messages.map { m ->
-                            if (m.id == assistantMsgId) completedMsg else m
-                        }
-                        current.copy(
-                            messages = msgs,
-                            chatSessions = refreshedSessions,
-                            isGenerating = false,
-                            pendingToolApproval = null,
-                            activeToolStatus = null,
-                            statusMessage = doneStatus,
-                            tokensPerSecond = finalSpeed,
-                            generationTimeSeconds = totalElapsed
-                        )
-                    }
-
-                    // Обновляем виджет на рабочем столе (передаем чистый ответ без <think> и <agent_steps_json>)
-                    val widgetAnswer = ThoughtParser.parse(finalText, isStreaming = false).answerText.ifBlank { finalText }
-                    if (widgetAnswer.isNotBlank()) {
-                        LLMWidgetProvider.updateAllWidgets(
-                            getApplication(),
-                            prompt,
-                            widgetAnswer,
-                            "${activeProvider.displayName} • $activeRemoteModel"
-                        )
-                    }
-
-                    // Если во время ответа пользователь поставил дополнение в очередь — отправляем его строго ПОСЛЕ завершения текущего ответа
-                    if (!wasCancelled && isActiveEpoch()) {
-                        dispatchNextQueuedFollowUp(currentChatId)
-                    }
-                } catch (e: Exception) {
-                    if (!isActiveEpoch()) return@launch
-                    Log.e(TAG, "Ошибка генерации через ${activeProvider.displayName}: ${e.message}")
-                    val errText = buildStepsPrefix(agentSteps) +
-                        "⚠️ Ошибка API (${activeProvider.displayName}): ${e.message ?: "Сбой соединения"}"
-                    val errorMsg = ChatMessage(
-                        id = assistantMsgId,
-                        role = MessageRole.ASSISTANT,
-                        text = errText,
-                        isStreaming = false
-                    )
-                    dbHelper.saveMessage(currentChatId, errorMsg)
-                    _uiState.update { current ->
-                        val msgs = current.messages.map { m ->
-                            if (m.id == assistantMsgId) errorMsg else m
-                        }
-                        current.copy(
-                            messages = msgs,
-                            isGenerating = false,
-                            pendingToolApproval = null,
-                            activeToolStatus = null,
-                            statusMessage = "Ошибка ${activeProvider.displayName}: ${e.message}"
-                        )
-                    }
-                }
-                return@launch
-            }
-
-            // Ветка 2: Локальная модель GGUF (также с самовосстановлением агентного цикла!)
-            var localConsecutiveRecoveries = 0
-            for (step in 1..maxSteps) {
-                if (isLocalCancelled || !isActiveEpoch()) break
-                val formattedPrompt = LlamaBridge.nativeFormatChat(
-                    rolesList.toTypedArray(),
-                    contentsList.toTypedArray()
+            val session = AgentSession()
+            val isCancelledCheck: () -> Boolean =
+                { isRemoteCancelled || isLocalCancelled || !isActiveEpoch() }
+            val stepSource: AgentStepSource = if (isLocal) {
+                LocalStepSource(
+                    temperature = activeTemperature,
+                    topP = activeTopP,
+                    isCancelled = isCancelledCheck
                 )
-                val stepBuilder = StringBuilder()
-                val stepsPrefix = buildStepsPrefix(agentSteps)
-
-                val callback = LlamaBridge.TokenCallback { tokenPiece ->
-                    if (!isLocalCancelled && isActiveEpoch()) {
-                        totalTokens++
-                        stepBuilder.append(tokenPiece)
-
-                        for (marker in ThoughtParser.STOP_MARKERS) {
-                            val idx = stepBuilder.indexOf(marker)
-                            if (idx != -1) {
-                                LlamaBridge.stopGeneration()
-                                stepBuilder.setLength(idx)
-                                break
-                            }
-                        }
-
-                        val currentStepClean = ThoughtParser.cleanStopTokens(stepBuilder.toString())
-                        val liveDisplay = stepsPrefix + currentStepClean
-                        val elapsedSec = (System.currentTimeMillis() - startTime) / 1000f
-                        val speed = if (elapsedSec > 0.05f) totalTokens / elapsedSec else 0.0f
-
-                        _uiState.update { current ->
-                            val msgs = current.messages.map { m ->
-                                if (m.id == assistantMsgId) {
-                                    m.copy(text = liveDisplay, tokensPerSec = speed, isStreaming = true)
-                                } else {
-                                    m
-                                }
-                            }
-                            current.copy(
-                                messages = msgs,
-                                totalTokensGenerated = totalTokens,
-                                tokensPerSecond = speed,
-                                generationTimeSeconds = elapsedSec
-                            )
-                        }
-                    }
-                }
-
-                LlamaBridge.nativeGenerate(
-                    formattedPrompt,
-                    2048,
-                    activeTemperature,
-                    activeTopP,
-                    callback
-                )
-
-                if (!isActiveEpoch()) return@launch
-                val stepRaw = ThoughtParser.cleanStopTokens(stepBuilder.toString())
-                finalStepText = stepRaw
-
-                val extraction = if (agentEnabled && !activePlanOnlyMode && !isLocalCancelled) {
-                    AgentTools.extractToolCallsDetailed(stepRaw)
-                } else {
-                    ToolCallExtraction(emptyList())
-                }
-                val toolCalls = extraction.calls
-
-                if (toolCalls.isNotEmpty()) {
-                    val stepReasoning = ThoughtParser.parse(stepRaw, isStreaming = false).thinkingText.orEmpty()
-                    localConsecutiveRecoveries = 0
-                    if (step == maxSteps) break
-
-                    val batch = executeAgentToolCalls(
-                        calls = toolCalls,
-                        confirmMode = activeConfirmMode,
-                        agentSteps = agentSteps,
-                        assistantMsgId = assistantMsgId,
-                        reasoningText = stepReasoning,
-                        isCancelled = { isLocalCancelled || !isActiveEpoch() }
-                    )
-                    if (isLocalCancelled || !isActiveEpoch()) break
-
-                    rolesList.add("assistant")
-                    contentsList.add(AgentTools.buildAssistantTurnForHistory(stepRaw, toolCalls))
-                    rolesList.add("user")
-                    contentsList.add("${batch.observation.take(4000)}\n\nПродолжи задачу или ответь пользователю на русском языке.")
-                    continue
-                }
-
-                if (agentEnabled && !isLocalCancelled && step < maxSteps) {
-                    val parsedStep = ThoughtParser.parse(stepRaw, isStreaming = false)
-                    if (extraction.hadMalformedAttempt && localConsecutiveRecoveries < MAX_CONSECUTIVE_RECOVERIES) {
-                        localConsecutiveRecoveries++
-                        rolesList.add("assistant")
-                        contentsList.add(parsedStep.answerText.take(200).ifBlank { "(некорректный вызов инструмента)" })
-                        rolesList.add("user")
-                        contentsList.add(
-                            "Ошибка формата <tool_call> (${extraction.malformedReason ?: "некорректный JSON"}). " +
-                            "Повтори вызов инструмента в валидном JSON: <tool_call>{\"tool\": \"...\", \"args\": {...}}</tool_call>."
-                        )
-                        _uiState.update { it.copy(statusMessage = "Агент исправляет формат команды...") }
-                        continue
-                    }
-                    if (parsedStep.answerText.isBlank() && localConsecutiveRecoveries < MAX_CONSECUTIVE_RECOVERIES) {
-                        localConsecutiveRecoveries++
-                        rolesList.add("assistant")
-                        contentsList.add("(рассуждение завершено)")
-                        rolesList.add("user")
-                        contentsList.add("Дай итоговый ответ пользователю на русском языке или вызови инструмент через <tool_call>.")
-                        _uiState.update { it.copy(statusMessage = "Агент продолжает после рассуждения...") }
-                        continue
-                    }
-                }
-
-                break
-            }
-
-            if (!isActiveEpoch()) return@launch
-
-            val totalElapsed = (System.currentTimeMillis() - startTime) / 1000f
-            val finalSpeed = if (totalElapsed > 0.05f) totalTokens / totalElapsed else 0.0f
-            val cleanFinalBody = AgentTools.stripToolCallBlocks(finalStepText)
-            val finalText = buildStepsPrefix(agentSteps) + cleanFinalBody
-            val wasCancelled = isLocalCancelled
-
-            val completedMsg = ChatMessage(
-                id = assistantMsgId,
-                role = MessageRole.ASSISTANT,
-                text = finalText,
-                tokensPerSec = finalSpeed,
-                isStreaming = false
-            )
-            dbHelper.saveMessage(currentChatId, completedMsg)
-            val refreshedSessions = dbHelper.getAllSessions()
-
-            val fileNote = if (loadedLocalFiles.isNotEmpty()) " (файлы: ${loadedLocalFiles.joinToString()})" else ""
-            val stepsNote = if (agentSteps.isNotEmpty()) " • действий: ${agentSteps.size}" else ""
-            val doneStatus = if (wasCancelled) {
-                "Генерация остановлена пользователем"
             } else {
-                "Готово. Токенов: $totalTokens (~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
+                OpenAiStepSource(
+                    provider = activeProvider,
+                    apiKey = activeApiKey,
+                    model = activeRemoteModel,
+                    conversationId = currentChatId,
+                    temperature = activeTemperature,
+                    customBaseUrl = activeCustomBaseUrl,
+                    thinkingEnabled = activeThinkingEnabled,
+                    isCancelled = isCancelledCheck
+                )
             }
-
-            _uiState.update { current ->
-                val msgs = current.messages.map { m ->
-                    if (m.id == assistantMsgId) completedMsg else m
+            // Различия контуров сведены к конфигурации: локальный контур не умеет
+            // нативные tool_calls, продолжение по length и итоговый шаг на лимите.
+            val config = if (isLocal) {
+                AgentEngineConfig(
+                    maxSteps = maxSteps,
+                    agentEnabled = agentEnabled,
+                    planOnlyMode = activePlanOnlyMode,
+                    supportsNativeToolCalls = false,
+                    supportsLengthContinuation = false,
+                    summarizeOnStepLimit = false,
+                    observationMaxChars = 4000,
+                    supportsVision = false,
+                    malformedAnswerPreviewChars = 200,
+                    notifyObservationStep = false,
+                    malformedStatus = { "Агент исправляет формат команды..." },
+                    blankStatus = "Агент продолжает после рассуждения...",
+                    malformedPrompt = { reason ->
+                        "Ошибка формата <tool_call> (${reason ?: "некорректный JSON"}). " +
+                            "Повтори вызов инструмента в валидном JSON: <tool_call>{\"tool\": \"...\", \"args\": {...}}</tool_call>."
+                    },
+                    blankPrompt = {
+                        "Дай итоговый ответ пользователю на русском языке или вызови инструмент через <tool_call>."
+                    },
+                    observationSuffix = "Продолжи задачу или ответь пользователю на русском языке."
+                )
+            } else {
+                AgentEngineConfig(
+                    maxSteps = maxSteps,
+                    agentEnabled = agentEnabled,
+                    planOnlyMode = activePlanOnlyMode,
+                    supportsNativeToolCalls = true,
+                    supportsLengthContinuation = true,
+                    summarizeOnStepLimit = true,
+                    supportsVision = activeProvider.supportsVision
+                )
+            }
+            val sink = object : AgentEventSink {
+                override fun onLiveText(
+                    displayText: String,
+                    totalTokens: Int,
+                    elapsedSeconds: Float,
+                    tokensPerSecond: Float
+                ) {
+                    _uiState.update { current ->
+                        val msgs = current.messages.map { m ->
+                            if (m.id == assistantMsgId) {
+                                m.copy(text = displayText, tokensPerSec = tokensPerSecond, isStreaming = true)
+                            } else {
+                                m
+                            }
+                        }
+                        current.copy(
+                            messages = msgs,
+                            totalTokensGenerated = totalTokens,
+                            tokensPerSecond = tokensPerSecond,
+                            generationTimeSeconds = elapsedSeconds
+                        )
+                    }
                 }
-                current.copy(
-                    messages = msgs,
-                    chatSessions = refreshedSessions,
-                    isGenerating = false,
-                    pendingToolApproval = null,
-                    activeToolStatus = null,
-                    statusMessage = doneStatus,
-                    tokensPerSecond = finalSpeed,
-                    generationTimeSeconds = totalElapsed
-                )
-            }
-            updateRamUsage()
 
-            val widgetAnswer = ThoughtParser.parse(finalText, isStreaming = false).answerText.ifBlank { finalText }
-            if (widgetAnswer.isNotBlank()) {
-                LLMWidgetProvider.updateAllWidgets(
-                    getApplication(),
-                    prompt,
-                    widgetAnswer,
-                    "Офлайн GGUF • ${_uiState.value.modelPath}"
-                )
+                override fun onStatus(message: String) {
+                    _uiState.update { it.copy(statusMessage = message) }
+                }
+            }
+            val toolExecutor = object : AgentToolExecutor {
+                override suspend fun executeBatch(
+                    calls: List<AgentToolCall>,
+                    reasoningText: String,
+                    isCancelled: () -> Boolean
+                ): AgentToolBatchResult {
+                    return executeAgentToolCalls(
+                        session = session,
+                        calls = calls,
+                        confirmMode = activeConfirmMode,
+                        assistantMsgId = assistantMsgId,
+                        reasoningText = reasoningText,
+                        isCancelled = isCancelled
+                    )
+                }
             }
 
-            if (!wasCancelled && isActiveEpoch()) {
-                dispatchNextQueuedFollowUp(currentChatId)
+            try {
+                val result = AgentEngine.run(
+                    session = session,
+                    initialHistory = initialHistory,
+                    stepSource = stepSource,
+                    toolExecutor = toolExecutor,
+                    config = config,
+                    isCancelled = isCancelledCheck,
+                    sink = sink
+                )
+                if (!isActiveEpoch()) return@launch
+
+                val totalElapsed = (System.currentTimeMillis() - session.startedAtMillis) / 1000f
+                val finalSpeed = if (totalElapsed > 0.05f) result.totalTokens / totalElapsed else 0.0f
+                val completedMsg = ChatMessage(
+                    id = assistantMsgId,
+                    role = MessageRole.ASSISTANT,
+                    text = result.finalText,
+                    tokensPerSec = finalSpeed,
+                    isStreaming = false
+                )
+                dbHelper.saveMessage(currentChatId, completedMsg)
+                val refreshedSessions = dbHelper.getAllSessions()
+
+                val fileNote = if (loadedLocalFiles.isNotEmpty()) " (файлы: ${loadedLocalFiles.joinToString()})" else ""
+                val stepsNote = if (result.steps.isNotEmpty()) " • действий: ${result.steps.size}" else ""
+                val doneStatus = if (result.cancelled) {
+                    "Генерация остановлена пользователем"
+                } else {
+                    "Готово. Токенов: ${result.totalTokens} (~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
+                }
+
+                _uiState.update { current ->
+                    val msgs = current.messages.map { m ->
+                        if (m.id == assistantMsgId) completedMsg else m
+                    }
+                    current.copy(
+                        messages = msgs,
+                        chatSessions = refreshedSessions,
+                        isGenerating = false,
+                        pendingToolApproval = null,
+                        activeToolStatus = null,
+                        statusMessage = doneStatus,
+                        tokensPerSecond = finalSpeed,
+                        generationTimeSeconds = totalElapsed
+                    )
+                }
+                if (isLocal) updateRamUsage()
+
+                val widgetAnswer = ThoughtParser.parse(result.finalText, isStreaming = false).answerText.ifBlank { result.finalText }
+                if (widgetAnswer.isNotBlank()) {
+                    LLMWidgetProvider.updateAllWidgets(
+                        getApplication(),
+                        prompt,
+                        widgetAnswer,
+                        if (isLocal) "Офлайн GGUF • ${_uiState.value.modelPath}" else "${activeProvider.displayName} • $activeRemoteModel"
+                    )
+                }
+
+                if (!result.cancelled && isActiveEpoch()) {
+                    dispatchNextQueuedFollowUp(currentChatId)
+                }
+            } catch (e: Exception) {
+                if (!isActiveEpoch()) return@launch
+                Log.e(TAG, "Ошибка генерации через ${activeProvider.displayName}: ${e.message}")
+                val errText = session.stepsPrefix() +
+                    "⚠️ Ошибка API (${activeProvider.displayName}): ${e.message ?: "Сбой соединения"}"
+                val errorMsg = ChatMessage(
+                    id = assistantMsgId,
+                    role = MessageRole.ASSISTANT,
+                    text = errText,
+                    isStreaming = false
+                )
+                dbHelper.saveMessage(currentChatId, errorMsg)
+                _uiState.update { current ->
+                    val msgs = current.messages.map { m ->
+                        if (m.id == assistantMsgId) errorMsg else m
+                    }
+                    current.copy(
+                        messages = msgs,
+                        isGenerating = false,
+                        pendingToolApproval = null,
+                        activeToolStatus = null,
+                        statusMessage = "Ошибка ${activeProvider.displayName}: ${e.message}"
+                    )
+                }
             }
         }
     }
 
-    private fun buildStepsPrefix(agentSteps: List<AgentStepLog>): String {
-        return ThoughtParser.encodeAgentSteps(agentSteps)
-    }
-
-    private data class ToolBatchResult(
-        val observation: String,
-        val imageDataUrls: List<String> = emptyList()
-    )
-
     private suspend fun executeAgentToolCalls(
+        session: AgentSession,
         calls: List<AgentToolCall>,
         confirmMode: AgentConfirmationMode,
-        agentSteps: MutableList<AgentStepLog>,
         assistantMsgId: String,
         reasoningText: String,
         isCancelled: () -> Boolean
-    ): ToolBatchResult {
+    ): AgentToolBatchResult {
         val observations = StringBuilder()
         val capturedImages = mutableListOf<String>()
 
         for (call in calls) {
             if (isCancelled()) break
+            session.addToolCall(call)
 
             val argsDisplay = AgentTools.formatArgsForDisplay(call).take(2000)
 
@@ -2361,9 +2067,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (!approved || isCancelled()) {
                     val shortTarget = approval.targetDisplay.lineSequence().firstOrNull()?.take(56) ?: ""
-                    agentSteps.add(
+                    session.addStep(
                         AgentStepLog(
-                            index = agentSteps.size + 1,
+                            index = session.steps().size + 1,
                             tool = call.tool,
                             status = "denied",
                             summary = "Отклонено: ${approval.title} ($shortTarget)",
@@ -2373,7 +2079,15 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                             reasoning = reasoningText
                         )
                     )
-                    updateAssistantStepsPreview(assistantMsgId, agentSteps)
+                    session.addToolResult(
+                        AgentToolResult(
+                            tool = call.tool,
+                            ok = false,
+                            summary = "Отклонено: ${approval.title}",
+                            output = "Операция отклонена пользователем."
+                        )
+                    )
+                    updateAssistantStepsPreview(assistantMsgId, session)
                     observations.append("<tool_result tool=\"${call.tool}\" status=\"denied\">\n")
                     observations.append("[Отклонено пользователем] Пользователь запретил выполнять операцию '${approval.title}' для '$shortTarget'.")
                     observations.append("\n</tool_result>\n")
@@ -2392,14 +2106,15 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             val t0 = System.currentTimeMillis()
             val res = AgentTools.execute(getApplication(), call)
             val elapsedMs = System.currentTimeMillis() - t0
+            session.addToolResult(res)
 
             if (!res.imageDataUrl.isNullOrBlank()) {
                 capturedImages.add(res.imageDataUrl)
             }
 
-            agentSteps.add(
+            session.addStep(
                 AgentStepLog(
-                    index = agentSteps.size + 1,
+                    index = session.steps().size + 1,
                     tool = call.tool,
                     status = if (res.ok) "ok" else "error",
                     summary = res.summary,
@@ -2409,7 +2124,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                     reasoning = reasoningText
                 )
             )
-            updateAssistantStepsPreview(assistantMsgId, agentSteps)
+            updateAssistantStepsPreview(assistantMsgId, session)
 
             observations.append("<tool_result tool=\"${call.tool}\" status=\"${if (res.ok) "ok" else "error"}\">\n")
             observations.append(res.output)
@@ -2417,11 +2132,11 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         _uiState.update { it.copy(activeToolStatus = null) }
-        return ToolBatchResult(observations.toString().trim(), capturedImages)
+        return AgentToolBatchResult(observations.toString().trim(), capturedImages)
     }
 
-    private fun updateAssistantStepsPreview(assistantMsgId: String, agentSteps: List<AgentStepLog>) {
-        val prefix = buildStepsPrefix(agentSteps)
+    private fun updateAssistantStepsPreview(assistantMsgId: String, session: AgentSession) {
+        val prefix = session.stepsPrefix()
         _uiState.update { current ->
             val msgs = current.messages.map { m ->
                 if (m.id == assistantMsgId) m.copy(text = prefix, isStreaming = true) else m
