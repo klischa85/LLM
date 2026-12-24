@@ -61,7 +61,29 @@ jobs:
           KEYSTORE_PATH="${RUNNER_TEMP}/llmnotes-release.jks"
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
           chmod 600 "$KEYSTORE_PATH"
-          keytool -list -keystore "$KEYSTORE_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" | grep -E "Alias name:|Certificate fingerprint|SHA256" || true
+          KEYTOOL_OUTPUT=$(keytool -list -v \
+            -keystore "$KEYSTORE_PATH" \
+            -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+            -alias "$ANDROID_KEY_ALIAS")
+          printf '%s\n' "$KEYTOOL_OUTPUT" | grep -E 'Alias name:|SHA256:'
+          KEYSTORE_CERT_SHA256=$(printf '%s\n' "$KEYTOOL_OUTPUT" \
+            | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' \
+            | head -n 1 \
+            | tr -d ':[:space:]' \
+            | tr '[:lower:]' '[:upper:]')
+          EXPECTED_RELEASE_CERT_SHA256="D4D59C539AE69972AFBA5327CDA0F50145606AA0D35CC6DCCB7A820C79DE0883"
+          if [ -z "$KEYSTORE_CERT_SHA256" ]; then
+            echo "::error::Unable to read SHA-256 certificate fingerprint from release keystore."
+            exit 1
+          fi
+          if [ "$KEYSTORE_CERT_SHA256" != "$EXPECTED_RELEASE_CERT_SHA256" ]; then
+            echo "::error::Release keystore certificate does not match the certificate of the last published version."
+            echo "::error::Expected: $EXPECTED_RELEASE_CERT_SHA256"
+            echo "::error::Keystore: $KEYSTORE_CERT_SHA256"
+            exit 1
+          fi
+          echo "Release keystore certificate SHA-256: $KEYSTORE_CERT_SHA256"
+          echo "ANDROID_KEYSTORE_CERT_SHA256=${KEYSTORE_CERT_SHA256}" >> "$GITHUB_ENV"
           echo "ANDROID_KEYSTORE_FILE=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
 
       - name: Build Release APK with Gradle
@@ -116,16 +138,27 @@ jobs:
         run: |
           APKSIGNER="${ANDROID_HOME}/build-tools/34.0.0/apksigner"
           CERT_OUT=$("$APKSIGNER" verify --print-certs "${{ steps.find_apk.outputs.apk_path }}")
-          echo "$CERT_OUT"
-          if echo "$CERT_OUT" | grep -qi "Android Debug"; then
+          printf '%s\n' "$CERT_OUT"
+          APK_CERT_SHA256=$(printf '%s\n' "$CERT_OUT" \
+            | sed -n 's/.*certificate SHA-256 digest:[[:space:]]*//p' \
+            | head -n 1 \
+            | tr -d ':[:space:]' \
+            | tr '[:lower:]' '[:upper:]')
+          if [ -z "$APK_CERT_SHA256" ]; then
+            echo "::error::Unable to read APK certificate SHA-256 fingerprint."
+            exit 1
+          fi
+          if printf '%s\n' "$CERT_OUT" | grep -qi 'Android Debug'; then
             echo "::error::APK was signed with an ephemeral Android Debug key instead of the permanent release keystore!"
             exit 1
           fi
-          if ! echo "$CERT_OUT" | grep -qi "d4d59c539ae69972afba5327cda0f50145606aa0d35cc6dccb7a820c79de0883"; then
-            echo "::error::APK certificate SHA-256 fingerprint does not match the permanent release key!"
+          if [ "$APK_CERT_SHA256" != "$ANDROID_KEYSTORE_CERT_SHA256" ]; then
+            echo "::error::APK certificate SHA-256 fingerprint does not match the release keystore!"
+            echo "::error::Keystore: $ANDROID_KEYSTORE_CERT_SHA256"
+            echo "::error::APK:      $APK_CERT_SHA256"
             exit 1
           fi
-          echo "Verified permanent release certificate (in-place updates enabled)."
+          echo "Verified APK certificate matches the permanent release keystore (in-place updates enabled)."
 
       - name: Remove temporary keystore
         if: always()
