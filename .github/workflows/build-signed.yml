@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-signed:
@@ -124,7 +124,35 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          set +e
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+          GRADLE_EXIT=$?
+          set -e
+          cp build.log /tmp/build.log
+          exit $GRADLE_EXIT
+
+      - name: Publish build log to ci-debug-log branch (temporary)
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DEFAULT_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/commits" -q '.[0].sha')
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/heads/ci-debug-log" -f sha="$DEFAULT_SHA" || true
+          EXISTING=$(gh api "repos/${GITHUB_REPOSITORY}/contents/debug-build.log?ref=ci-debug-log" -q '.sha' 2>/dev/null || true)
+          if [ -n "$EXISTING" ]; then
+            gh api -X PUT "repos/${GITHUB_REPOSITORY}/contents/debug-build.log" \
+              -f message="debug build log ${GITHUB_SHA}" \
+              -f content="$(base64 -w0 /tmp/build.log)" \
+              -f sha="$EXISTING" -f branch="ci-debug-log"
+          else
+            gh api -X PUT "repos/${GITHUB_REPOSITORY}/contents/debug-build.log" \
+              -f message="debug build log ${GITHUB_SHA}" \
+              -f content="$(base64 -w0 /tmp/build.log)" \
+              -f branch="ci-debug-log"
+          fi
 
       - name: Verify APK certificate and prepare artifact
         run: |
