@@ -1,0 +1,61 @@
+package com.klischa.llmnotes.llm
+
+import com.klischa.llmnotes.api.ApiChatMessage
+import com.klischa.llmnotes.api.LLMProviderType
+import com.klischa.llmnotes.api.OpenCodeClient
+
+/**
+ * Клиент всех OpenAI-совместимых провайдеров (Этап 1): DeepSeek, OpenRouter,
+ * Groq, OpenCode Zen/Go, Gemini, свой Base URL и нативный Anthropic Messages API
+ * (последний выбирается внутри [OpenCodeClient] по `provider.isAnthropicNative`).
+ * Тонкая обёртка: движок получает `finishReason` и нативные `tool_calls`.
+ */
+class OpenAiCompatibleClient(
+    private val provider: LLMProviderType,
+    private val apiKey: String,
+    private val model: String,
+    private val conversationId: String,
+    private val temperature: Float,
+    private val customBaseUrl: String,
+    private val thinkingEnabled: Boolean
+) : ModelClient {
+
+    override val id: String = "openai-compatible:${provider.name.lowercase()}"
+
+    override val capabilities: ModelCapabilities = ModelCapabilities(
+        isLocal = false,
+        supportsNativeToolCalls = true,
+        supportsLengthContinuation = true,
+        summarizeOnStepLimit = true,
+        supportsVision = provider.supportsVision,
+        historyLimit = 10,
+        compactSkills = false,
+        observationMaxChars = null,
+        malformedAnswerPreviewChars = 400,
+        notifyObservationStep = true,
+        recovery = RecoveryPrompts.cloud()
+    )
+
+    override suspend fun stream(
+        messages: List<ApiChatMessage>,
+        onToken: (String) -> Unit,
+        isCancelled: () -> Boolean
+    ): ModelStreamResult {
+        val result = OpenCodeClient.streamChatCompletions(
+            provider = provider,
+            apiKey = apiKey,
+            model = model,
+            messages = messages,
+            conversationId = conversationId,
+            temperature = temperature,
+            customBaseUrl = customBaseUrl,
+            thinkingEnabled = thinkingEnabled,
+            onToken = onToken,
+            isCancelled = isCancelled
+        )
+        return ModelStreamResult(
+            finishReason = result.finishReason,
+            nativeToolCalls = result.nativeToolCalls
+        )
+    }
+}

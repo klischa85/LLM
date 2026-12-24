@@ -13,15 +13,15 @@ import com.klischa.llmnotes.agent.AgentEngine
 import com.klischa.llmnotes.agent.AgentEngineConfig
 import com.klischa.llmnotes.agent.AgentEventSink
 import com.klischa.llmnotes.agent.AgentSession
-import com.klischa.llmnotes.agent.AgentStepSource
 import com.klischa.llmnotes.agent.AgentToolBatchResult
 import com.klischa.llmnotes.agent.AgentToolExecutor
-import com.klischa.llmnotes.agent.LocalStepSource
-import com.klischa.llmnotes.agent.OpenAiStepSource
 import com.klischa.llmnotes.api.ApiChatMessage
 import com.klischa.llmnotes.api.LLMProviderType
 import com.klischa.llmnotes.api.OpenCodeClient
 import com.klischa.llmnotes.browser.AgentBrowserEngine
+import com.klischa.llmnotes.llm.ModelClient
+import com.klischa.llmnotes.llm.ModelClientFactory
+import com.klischa.llmnotes.llm.ModelReadiness
 import com.klischa.llmnotes.browser.BrowserSearchEngine
 import com.klischa.llmnotes.security.SecureKeyStore
 import com.klischa.llmnotes.ui.buildDeepSeekSystemPrefix
@@ -1633,25 +1633,34 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val isLocal = stateSnapshot.providerType == LLMProviderType.LOCAL_GGUF
-        if (isLocal && !stateSnapshot.isModelLoaded) return
-        if (stateSnapshot.providerType == LLMProviderType.CUSTOM_OPENAI && stateSnapshot.customBaseUrl.isBlank()) {
-            _uiState.update {
-                it.copy(
-                    statusMessage = "Укажите Base URL для своего OpenAI API",
-                    isProviderDialogVisible = true
-                )
+        // Готовность определяет ModelClientFactory (фичефлаг локального GGUF,
+        // Base URL, API-ключ); внутри логики шагов провайдер не проверяется.
+        when (ModelClientFactory.readiness(
+            provider = stateSnapshot.providerType,
+            isModelLoaded = stateSnapshot.isModelLoaded,
+            customBaseUrl = stateSnapshot.customBaseUrl,
+            hasCurrentApiKey = stateSnapshot.hasCurrentApiKey
+        )) {
+            ModelReadiness.Ready -> Unit
+            ModelReadiness.LocalDisabled -> return
+            ModelReadiness.MissingBaseUrl -> {
+                _uiState.update {
+                    it.copy(
+                        statusMessage = "Укажите Base URL для своего OpenAI API",
+                        isProviderDialogVisible = true
+                    )
+                }
+                return
             }
-            return
-        }
-        if (!isLocal && stateSnapshot.providerType.requiresApiKey && !stateSnapshot.hasCurrentApiKey) {
-            _uiState.update {
-                it.copy(
-                    statusMessage = "Укажите API-ключ для ${stateSnapshot.providerType.displayName}",
-                    isProviderDialogVisible = true
-                )
+            ModelReadiness.MissingApiKey -> {
+                _uiState.update {
+                    it.copy(
+                        statusMessage = "Укажите API-ключ для ${stateSnapshot.providerType.displayName}",
+                        isProviderDialogVisible = true
+                    )
+                }
+                return
             }
-            return
         }
 
         val displayUserText = if (attached != null) {
@@ -1710,7 +1719,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         generationJob = viewModelScope.launch(Dispatchers.IO) {
             if (!isActiveEpoch()) return@launch
 
-            val activeApiKey = if (!isLocal) SecureKeyStore.getKey(getApplication(), activeProvider) else ""
+            val activeApiKey = SecureKeyStore.getKey(getApplication(), activeProvider)
 
             val currentChatId = existingChatId.ifBlank {
                 val newId = UUID.randomUUID().toString()
@@ -1720,6 +1729,19 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 newId
             }
+
+            // Единый транспорт: дальше в sendMessage провайдер не проверяется —
+            // поведение берётся из modelClient.capabilities.
+            val modelClient: ModelClient = ModelClientFactory.create(
+                provider = activeProvider,
+                apiKey = activeApiKey,
+                model = activeRemoteModel,
+                temperature = activeTemperature,
+                topP = activeTopP,
+                customBaseUrl = activeCustomBaseUrl,
+                thinkingEnabled = activeThinkingEnabled,
+                conversationId = currentChatId
+            )
 
             // Сохраняем сообщение пользователя в БД
             dbHelper.saveMessage(currentChatId, userMessage)
@@ -1737,14 +1759,14 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             // Собираем историю диалога (последние 10 сообщений; для локального GGUF — 6 для экономии контекста)
-            val historyForPrompt = previousMessages.takeLast(if (isLocal) 6 else 10)
+            val historyForPrompt = previousMessages.takeLast(modelClient.capabilities.historyLimit)
             val initialHistory = mutableListOf<ApiChatMessage>()
 
             // 1. Системный промпт + активные скиллы + телеметрия устройства + инструкции агента + директива размышлений
             val resolvedSkills = SkillManager.resolveSkillsForPrompt(
                 allSkills = activeSkillsSnapshot,
                 userPrompt = prompt,
-                isLocalCompact = isLocal
+                isLocalCompact = modelClient.capabilities.compactSkills
             )
             val effectiveUserPromptText = resolvedSkills.cleanedPrompt
 
@@ -1843,60 +1865,26 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             val session = AgentSession()
             val isCancelledCheck: () -> Boolean =
                 { isRemoteCancelled || isLocalCancelled || !isActiveEpoch() }
-            val stepSource: AgentStepSource = if (isLocal) {
-                LocalStepSource(
-                    temperature = activeTemperature,
-                    topP = activeTopP,
-                    isCancelled = isCancelledCheck
-                )
-            } else {
-                OpenAiStepSource(
-                    provider = activeProvider,
-                    apiKey = activeApiKey,
-                    model = activeRemoteModel,
-                    conversationId = currentChatId,
-                    temperature = activeTemperature,
-                    customBaseUrl = activeCustomBaseUrl,
-                    thinkingEnabled = activeThinkingEnabled,
-                    isCancelled = isCancelledCheck
-                )
-            }
-            // Различия контуров сведены к конфигурации: локальный контур не умеет
-            // нативные tool_calls, продолжение по length и итоговый шаг на лимите.
-            val config = if (isLocal) {
-                AgentEngineConfig(
-                    maxSteps = maxSteps,
-                    agentEnabled = agentEnabled,
-                    planOnlyMode = activePlanOnlyMode,
-                    supportsNativeToolCalls = false,
-                    supportsLengthContinuation = false,
-                    summarizeOnStepLimit = false,
-                    observationMaxChars = 4000,
-                    supportsVision = false,
-                    malformedAnswerPreviewChars = 200,
-                    notifyObservationStep = false,
-                    malformedStatus = { "Агент исправляет формат команды..." },
-                    blankStatus = "Агент продолжает после рассуждения...",
-                    malformedPrompt = { reason ->
-                        "Ошибка формата <tool_call> (${reason ?: "некорректный JSON"}). " +
-                            "Повтори вызов инструмента в валидном JSON: <tool_call>{\"tool\": \"...\", \"args\": {...}}</tool_call>."
-                    },
-                    blankPrompt = {
-                        "Дай итоговый ответ пользователю на русском языке или вызови инструмент через <tool_call>."
-                    },
-                    observationSuffix = "Продолжи задачу или ответь пользователю на русском языке."
-                )
-            } else {
-                AgentEngineConfig(
-                    maxSteps = maxSteps,
-                    agentEnabled = agentEnabled,
-                    planOnlyMode = activePlanOnlyMode,
-                    supportsNativeToolCalls = true,
-                    supportsLengthContinuation = true,
-                    summarizeOnStepLimit = true,
-                    supportsVision = activeProvider.supportsVision
-                )
-            }
+            val cap = modelClient.capabilities
+            val config = AgentEngineConfig(
+                maxSteps = maxSteps,
+                agentEnabled = agentEnabled,
+                planOnlyMode = activePlanOnlyMode,
+                supportsNativeToolCalls = cap.supportsNativeToolCalls,
+                supportsLengthContinuation = cap.supportsLengthContinuation,
+                summarizeOnStepLimit = cap.summarizeOnStepLimit,
+                observationMaxChars = cap.observationMaxChars,
+                supportsVision = cap.supportsVision,
+                malformedAnswerPreviewChars = cap.malformedAnswerPreviewChars,
+                notifyObservationStep = cap.notifyObservationStep,
+                malformedStatus = cap.recovery.malformedStatus,
+                blankStatus = cap.recovery.blankStatus,
+                malformedPrompt = cap.recovery.malformed,
+                blankPrompt = cap.recovery.blank,
+                lengthContinuationPrompt = cap.recovery.lengthContinuationPrompt,
+                observationSuffix = cap.recovery.observationSuffix,
+                stepLimitPrompt = cap.recovery.stepLimitPrompt
+            )
             val sink = object : AgentEventSink {
                 override fun onLiveText(
                     displayText: String,
@@ -1946,7 +1934,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 val result = AgentEngine.run(
                     session = session,
                     initialHistory = initialHistory,
-                    stepSource = stepSource,
+                    modelClient = modelClient,
                     toolExecutor = toolExecutor,
                     config = config,
                     isCancelled = isCancelledCheck,
@@ -1989,7 +1977,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         generationTimeSeconds = totalElapsed
                     )
                 }
-                if (isLocal) updateRamUsage()
+                if (modelClient.capabilities.isLocal) updateRamUsage()
 
                 val widgetAnswer = ThoughtParser.parse(result.finalText, isStreaming = false).answerText.ifBlank { result.finalText }
                 if (widgetAnswer.isNotBlank()) {
@@ -1997,7 +1985,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         getApplication(),
                         prompt,
                         widgetAnswer,
-                        if (isLocal) "Офлайн GGUF • ${_uiState.value.modelPath}" else "${activeProvider.displayName} • $activeRemoteModel"
+                        if (modelClient.capabilities.isLocal) "Офлайн GGUF • ${_uiState.value.modelPath}" else "${activeProvider.displayName} • $activeRemoteModel"
                     )
                 }
 

@@ -1,29 +1,45 @@
-package com.klischa.llmnotes.agent
+package com.klischa.llmnotes.llm
 
 import com.klischa.llmnotes.LlamaBridge
 import com.klischa.llmnotes.ThoughtParser
 import com.klischa.llmnotes.api.ApiChatMessage
 
 /**
- * Источник шагов для локальной GGUF-модели через llama.cpp (Этап 0).
- * Тонкая обёртка над [LlamaBridge]: история конвертируется в роли/контент на
+ * Клиент локальной GGUF-модели через llama.cpp (Этап 1), за фичефлагом
+ * [LLMFlags.LOCAL_GGUF_ENABLED]. История конвертируется в роли/контент на
  * каждом шаге, как раньше в ветке 2 `sendMessage`. Отсечение по STOP_MARKERS
  * (остановка нативной генерации) сохранено: движку передаётся только часть
  * куска до маркера.
  */
-class LocalStepSource(
+class LocalLlamaClient(
     private val temperature: Float,
-    private val topP: Float,
-    private val isCancelled: () -> Boolean
-) : AgentStepSource {
+    private val topP: Float
+) : ModelClient {
 
-    override suspend fun generateStep(
-        history: List<ApiChatMessage>,
-        onToken: (String) -> Unit
-    ): AgentStepOutcome {
+    override val id: String = "local-llama"
+
+    override val capabilities: ModelCapabilities = ModelCapabilities(
+        isLocal = true,
+        supportsNativeToolCalls = false,
+        supportsLengthContinuation = false,
+        summarizeOnStepLimit = false,
+        supportsVision = false,
+        historyLimit = 6,
+        compactSkills = true,
+        observationMaxChars = 4000,
+        malformedAnswerPreviewChars = 200,
+        notifyObservationStep = false,
+        recovery = RecoveryPrompts.local()
+    )
+
+    override suspend fun stream(
+        messages: List<ApiChatMessage>,
+        onToken: (String) -> Unit,
+        isCancelled: () -> Boolean
+    ): ModelStreamResult {
         val formattedPrompt = LlamaBridge.nativeFormatChat(
-            history.map { it.role }.toTypedArray(),
-            history.map { it.content }.toTypedArray()
+            messages.map { it.role }.toTypedArray(),
+            messages.map { it.content }.toTypedArray()
         )
         val mirror = StringBuilder()
 
@@ -53,6 +69,6 @@ class LocalStepSource(
                 }
             }
         )
-        return AgentStepOutcome()
+        return ModelStreamResult()
     }
 }

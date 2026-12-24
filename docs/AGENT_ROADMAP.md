@@ -3,8 +3,8 @@
 Документ фиксирует план рефакторинга: превратить приложение из чата с инструментами
 в полноценный агент в духе OpenCode.
 
-**Статус:** Этап 0 выполнен в ветке `arena/4a55fab9-llm` (CI зелёный: подписанный
-release APK собран, run 51666609478); следующий — Этап 1 (единый `ModelClient`).
+**Статус:** Этап 1 выполнен в ветке `arena/4a55fab9-llm` (ожидает зелёного CI);
+следующий — Этап 2 (нормальный tool calling).
 
 ## 1. Главный вывод
 
@@ -117,3 +117,24 @@ _Критерий: APK собирается в CI, чат работает ка�
   проверены баланс скобок и отсутствие ссылок на удалённые `rolesList` /
   `contentsList` / `buildStepsPrefix`. Движок теперь тестируем, но тестовой
   инфраструктуры в проекте нет — тесты появятся вместе с Этапом 1.
+
+
+### Этап 1 — единый `ModelClient` (ветка `arena/4a55fab9-llm`)
+
+- Новый пакет `llm/`: `ModelClient` (`stream(messages, onToken, isCancelled)`),
+  `ModelCapabilities` и `RecoveryPrompts` (тексты восстановления облака/локального
+  контура сохранены как два набора). `AgentEngine` ходит напрямую в клиент;
+  промежуточный `AgentStepSource` и `OpenAiStepSource`/`LocalStepSource` удалены.
+- `OpenAiCompatibleClient` — обёртка над `OpenCodeClient.streamChatCompletions`
+  для всех API-провайдеров (включая нативный Anthropic внутри `OpenCodeClient`).
+- `LocalLlamaClient` — обёртка над `LlamaBridge` (отсечение по `STOP_MARKERS`
+  сохранено) за фичефлагом `LLMFlags.LOCAL_GGUF_ENABLED = false`. Фабрика
+  `ModelClientFactory` — единственная точка, где провайдер превращается в клиент;
+  она же отдаёт `ModelReadiness` вместо трёх разрозненных проверок в `sendMessage`.
+- В `LLMViewModel.sendMessage` ветвления по `LOCAL_GGUF` внутри логики шагов
+  не осталось: история, компактность скиллов, конфиг движка и финал берутся из
+  `modelClient.capabilities`. Ключ читается безусловно (`SecureKeyStore.getKey`
+  для `LOCAL_GGUF` уже возвращает `""`).
+- `DeepSeekWebClient` сознательно не создан: веб-чат — не messages-транспорт
+  (скрейп WebView + свой `DeepSeekWebController.runToolLoop`), фабрика на него
+  бросает `IllegalStateException`, путь через `startHiddenWebExchange` не тронут.

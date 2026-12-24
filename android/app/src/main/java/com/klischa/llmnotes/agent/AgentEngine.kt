@@ -4,33 +4,8 @@ import com.klischa.llmnotes.AgentToolCall
 import com.klischa.llmnotes.AgentTools
 import com.klischa.llmnotes.ThoughtParser
 import com.klischa.llmnotes.api.ApiChatMessage
-
-/**
- * Результат одного вызова источника шагов (облачный HTTP API или локальный GGUF).
- *
- * [finishReason] и [nativeToolCalls] есть только у облачного контура; локальный
- * источник возвращает их пустыми, и движок ведёт себя так же, как раньше ветка 2.
- */
-data class AgentStepOutcome(
-    val finishReason: String? = null,
-    val nativeToolCalls: List<AgentToolCall> = emptyList()
-)
-
-/**
- * Источник одного шага генерации. Единственное место, где движок различает
- * облако и локальную модель: всё остальное (парсинг вызовов, подтверждения,
- * восстановление после битых вызовов, стоп-условия) — один общий цикл.
- */
-interface AgentStepSource {
-    /**
-     * Генерирует один шаг по [history]. Каждый полученный кусок текста передаётся
-     * в [onToken] по мере прихода (движок отвечает за счётчики и живой предпросмотр).
-     */
-    suspend fun generateStep(
-        history: List<ApiChatMessage>,
-        onToken: (String) -> Unit
-    ): AgentStepOutcome
-}
+import com.klischa.llmnotes.llm.ModelClient
+import com.klischa.llmnotes.llm.RecoveryPrompts
 
 /** Результат выполнения одной партии вызовов инструментов. */
 data class AgentToolBatchResult(
@@ -87,29 +62,13 @@ data class AgentEngineConfig(
     val malformedAnswerPreviewChars: Int = 400,
     /** Статус после выполнения инструментов. Локальный контур раньше его не ставил. */
     val notifyObservationStep: Boolean = true,
-    val malformedStatus: (Int) -> String = { attempt -> "Агент исправляет формат команды (попытка $attempt)..." },
-    val blankStatus: String = "Агент продолжает работу после рассуждения...",
-    val malformedPrompt: (String?) -> String = { reason ->
-        "Ошибка разбора <tool_call>: ${reason ?: "некорректный JSON"}. " +
-            "Повтори вызов инструмента в строго валидном JSON внутри <tool_call>{\\\"tool\\\": \\\"имя\\\", \\\"args\\\": {...}}</tool_call> " +
-            "(экранируй переносы строк как \\\\n и кавычки как \\\\\\\"). Не пиши лишних тегов."
-    },
-    val blankPrompt: (String?) -> String = { finishReason ->
-        if (finishReason == "length") {
-            "Твои рассуждения оборвались по лимиту длины ответа. Сразу вызови нужный инструмент через <tool_call> или кратко ответь пользователю на русском языке."
-        } else {
-            "Ты завершил рассуждение, но не вызвал инструмент и не написал ответ пользователю. " +
-                "Если нужно выполнить действие — выведи валидный блок <tool_call>{\"tool\": \"...\", \"args\": {...}}</tool_call>, " +
-                "иначе дай понятный итоговый ответ пользователю на русском языке."
-        }
-    },
-    val lengthContinuationPrompt: String =
-        "Твой ответ оборвался из-за лимита длины. Продолжи строго с того места, где остановился, не повторяя уже написанное.",
-    val observationSuffix: String =
-        "Проанализируй результат и продолжи выполнение задачи (вызови следующий инструмент через <tool_call>, если нужно) или дай итоговый ответ пользователю на русском языке.",
-    val stepLimitPrompt: (Int) -> String = { maxSteps ->
-        "Достигнут лимит шагов агента ($maxSteps). Не вызывай больше инструменты — кратко подведи итог выполненных действий и укажи, что осталось сделать, на русском языке."
-    }
+    val malformedStatus: (Int) -> String = RecoveryPrompts.cloud().malformedStatus,
+    val blankStatus: String = RecoveryPrompts.cloud().blankStatus,
+    val malformedPrompt: (String?) -> String = RecoveryPrompts.cloud().malformed,
+    val blankPrompt: (String?) -> String = RecoveryPrompts.cloud().blank,
+    val lengthContinuationPrompt: String = RecoveryPrompts.cloud().lengthContinuationPrompt,
+    val observationSuffix: String = RecoveryPrompts.cloud().observationSuffix,
+    val stepLimitPrompt: (Int) -> String = RecoveryPrompts.cloud().stepLimitPrompt
 )
 
 /** Итог запуска движка. Сохранение в БД и виджет — ответственность вызывающего. */
@@ -125,16 +84,18 @@ data class AgentRunResult(
  *
  * До рефакторинга этот цикл был продублирован в `LLMViewModel.sendMessage`:
  * ветка 1 для облачных провайдеров и ветка 2 для локального GGUF. Теперь цикл
- * один; различия контуров сведены к [AgentStepSource] и [AgentEngineConfig].
- * Поведение шагов сохранено: порядок проверок восстановления, лимиты,
- * формулировки промптов восстановления и итоговый шаг на лимите шагов.
+ * один; различия контуров сведены к [ModelClient] (транспорт и
+ * `capabilities`) и [AgentEngineConfig] (поведение цикла). Движок не знает,
+ * облачный это провайдер или локальная модель. Поведение шагов сохранено:
+ * порядок проверок восстановления, лимиты, формулировки промптов
+ * восстановления и итоговый шаг на лимите шагов.
  */
 object AgentEngine {
 
     suspend fun run(
         session: AgentSession,
         initialHistory: List<ApiChatMessage>,
-        stepSource: AgentStepSource,
+        modelClient: ModelClient,
         toolExecutor: AgentToolExecutor,
         config: AgentEngineConfig,
         isCancelled: () -> Boolean,
@@ -167,7 +128,7 @@ object AgentEngine {
                 accumulatedAnswerParts.toString() + "\n"
             } else ""
 
-            val outcome = stepSource.generateStep(session.history()) { tokenPiece ->
+            val outcome = modelClient.stream(session.history()) { tokenPiece ->
                 if (!isCancelled()) {
                     totalTokens++
                     session.addTokens(1)
@@ -245,7 +206,7 @@ object AgentEngine {
                 session.addHistory(ApiChatMessage("user", config.stepLimitPrompt(config.maxSteps)))
                 sink.onStatus("Агент формирует итог...")
                 val summaryBuilder = StringBuilder()
-                stepSource.generateStep(session.history()) { piece ->
+                modelClient.stream(session.history()) { piece ->
                     if (!isCancelled()) {
                         totalTokens++
                         session.addTokens(1)
