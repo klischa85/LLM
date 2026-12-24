@@ -126,8 +126,10 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -o pipefail
+          set +e
           ./gradlew :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
           GRADLE_EXIT=$?
+          set -e
           cp build.log /tmp/build.log
           exit $GRADLE_EXIT
 
