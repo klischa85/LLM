@@ -45,6 +45,16 @@ android {
         !releaseKeyAlias.isNullOrBlank() &&
         !releaseKeyPassword.isNullOrBlank() &&
         file(releaseKeystorePath).exists()
+    val releaseTaskRequested = gradle.startParameter.taskNames.any { task ->
+        task.substringAfterLast(':').contains("release", ignoreCase = true)
+    }
+
+    // Release без постоянного сертификата недопустим: такой APK нельзя установить
+    // поверх опубликованной версии. Debug-сборка при этом работает без secrets.
+    check(!releaseTaskRequested || hasReleaseSigning) {
+        "Release signing is required. Set ANDROID_KEYSTORE_FILE, " +
+            "ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD."
+    }
 
     signingConfigs {
         create("release") {
@@ -64,11 +74,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = if (hasReleaseSigning) {
-                signingConfigs.getByName("release")
-            } else {
-                logger.warn("ANDROID_KEYSTORE_* env vars not set; falling back to local debug signingConfig")
-                signingConfigs.getByName("debug")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
             }
         }
         debug {
