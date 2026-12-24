@@ -128,14 +128,19 @@ object AgentEngine {
                 accumulatedAnswerParts.toString() + "\n"
             } else ""
 
-            val outcome = modelClient.stream(session.history()) { tokenPiece ->
-                if (!isCancelled()) {
-                    totalTokens++
-                    session.addTokens(1)
-                    stepBuilder.append(tokenPiece)
-                    publishLive(stepBuilder, priorContinuationPrefix)
-                }
-            }
+            // onToken передаётся явно: trailing lambda привязалась бы к isCancelled.
+            val outcome = modelClient.stream(
+                messages = session.history(),
+                onToken = { tokenPiece ->
+                    if (!isCancelled()) {
+                        totalTokens++
+                        session.addTokens(1)
+                        stepBuilder.append(tokenPiece)
+                        publishLive(stepBuilder, priorContinuationPrefix)
+                    }
+                },
+                isCancelled = isCancelled
+            )
 
             if (isCancelled()) break
 
@@ -206,14 +211,18 @@ object AgentEngine {
                 session.addHistory(ApiChatMessage("user", config.stepLimitPrompt(config.maxSteps)))
                 sink.onStatus("Агент формирует итог...")
                 val summaryBuilder = StringBuilder()
-                modelClient.stream(session.history()) { piece ->
-                    if (!isCancelled()) {
-                        totalTokens++
-                        session.addTokens(1)
-                        summaryBuilder.append(piece)
-                        publishLive(summaryBuilder, "")
-                    }
-                }
+                modelClient.stream(
+                    messages = session.history(),
+                    onToken = { piece ->
+                        if (!isCancelled()) {
+                            totalTokens++
+                            session.addTokens(1)
+                            summaryBuilder.append(piece)
+                            publishLive(summaryBuilder, "")
+                        }
+                    },
+                    isCancelled = isCancelled
+                )
                 finalStepText = ThoughtParser.cleanStopTokens(summaryBuilder.toString())
                 break
             }
