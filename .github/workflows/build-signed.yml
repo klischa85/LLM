@@ -43,7 +43,15 @@ jobs:
 
           echo "Using sdkmanager: $SDKMANAGER"
           "$SDKMANAGER" --sdk_root="${ANDROID_HOME}" --version
+          set +e
           yes | "$SDKMANAGER" --sdk_root="${ANDROID_HOME}" --licenses
+          SDKMANAGER_STATUS="${PIPESTATUS[1]}"
+          set -e
+          if [ "$SDKMANAGER_STATUS" -ne 0 ]; then
+            echo "::error::sdkmanager --licenses failed with exit code $SDKMANAGER_STATUS"
+            exit "$SDKMANAGER_STATUS"
+          fi
+
           "$SDKMANAGER" --sdk_root="${ANDROID_HOME}" \
             'platform-tools' \
             'platforms;android-34' \
