@@ -124,7 +124,22 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+          cp build.log /tmp/build.log
+
+      - name: Publish build log to ci-debug-log branch (temporary)
+        if: always()
+        run: |
+          git config user.name "ci-debug"
+          git config user.email "ci-debug@users.noreply.github.com"
+          cp /tmp/build.log ./debug-build.log
+          git checkout --orphan ci-debug-log
+          git rm -rf . --quiet 2>/dev/null || true
+          git add debug-build.log
+          git commit -m "debug build log for ${GITHUB_SHA}"
+          git push -f origin ci-debug-log
 
       - name: Verify APK certificate and prepare artifact
         run: |
