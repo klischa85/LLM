@@ -5,7 +5,6 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.decodeFromString
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -55,7 +54,7 @@ object TextToolProtocol {
         val calls = mutableListOf<AgentToolCall>()
         for (block in blocks) {
             val dto = try {
-                json.decodeFromString<TextToolCallDto>(block.trim())
+                json.decodeFromString(TextToolCallDto.serializer(), block.trim())
             } catch (e: Exception) {
                 return TextToolParseResult.Malformed(
                     "невалидный JSON в <tool_call>: ${e.message?.take(160)}"
