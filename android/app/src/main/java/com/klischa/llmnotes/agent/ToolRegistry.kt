@@ -384,10 +384,10 @@ object ToolRegistry {
         put("description", description)
     }
 
-    private fun int(description: String, default: Int): JSONObject = JSONObject().apply {
+    private fun int(description: String, default: Int? = null): JSONObject = JSONObject().apply {
         put("type", "integer")
         put("description", description)
-        put("default", default)
+        if (default != null) put("default", default)
     }
 
     private fun bool(description: String, default: Boolean): JSONObject = JSONObject().apply {

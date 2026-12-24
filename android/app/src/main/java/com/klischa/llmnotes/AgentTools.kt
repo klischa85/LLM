@@ -5,6 +5,7 @@ import android.media.MediaScannerConnection
 import android.os.Environment
 import android.util.Log
 import com.klischa.llmnotes.agent.ToolRegistry
+import com.klischa.llmnotes.agent.ToolRisk
 import com.klischa.llmnotes.browser.AgentBrowserEngine
 import com.klischa.llmnotes.browser.BrowserSearchEngine
 import org.json.JSONObject
