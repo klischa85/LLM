@@ -1386,6 +1386,12 @@ object OpenCodeClient {
                 )
             }
 
+            if (generatedTokenCount == 0 &&
+                (receivedContentChars > 0 || receivedReasoningChars > 0 || nativeToolNames.isNotEmpty())
+            ) {
+                // A zero placeholder must never erase visible generated output.
+                generatedTokenCount = null
+            }
             return StreamCompletionResult(
                 finishReason = finishReason,
                 nativeToolCalls = assembledNativeCalls,
@@ -1577,7 +1583,8 @@ object OpenCodeClient {
                     }
 
                     val eventUsage = when (ev.optString("type")) {
-                        "message_start" -> ev.optJSONObject("message")?.optJSONObject("usage")
+                        // message_start output_tokens is an initial zero placeholder;
+                        // message_delta carries the final output usage.
                         "message_delta" -> ev.optJSONObject("usage")
                         else -> null
                     }
@@ -1692,6 +1699,11 @@ object OpenCodeClient {
                 finishReason = "tool_use"
             }
 
+            if (generatedTokenCount == 0 &&
+                (receivedContentChars > 0 || receivedReasoningChars > 0 || nativeToolNames.isNotEmpty())
+            ) {
+                generatedTokenCount = null
+            }
             return StreamCompletionResult(
                 finishReason = finishReason,
                 nativeToolCalls = assembledNativeCalls,
