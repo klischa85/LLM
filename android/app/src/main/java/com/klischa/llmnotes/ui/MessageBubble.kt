@@ -34,7 +34,6 @@ import androidx.compose.runtime.setValue
 @Composable
 fun ChatMessageBubble(
     message: ChatMessage,
-    showThinking: Boolean = true,
     onCopyClick: () -> Unit,
     onRollbackClick: () -> Unit = {}
 ) {
@@ -49,8 +48,9 @@ fun ChatMessageBubble(
     }
 
     val displayAnswer = parsed.answerText
-    // Рассуждения остаются видимыми и после завершения ответа; пользователь может свернуть вручную.
-    var isThoughtExpanded by remember(message.id) { mutableStateOf(true) }
+    // Размышления не скрываются настройкой Thinking: они всегда доступны
+    // в свёрнутом блоке и раскрываются только по желанию пользователя.
+    var isThoughtExpanded by remember(message.id) { mutableStateOf(false) }
 
     val codeBlocks = remember(displayAnswer) {
         if (!isUser) FileStorageManager.extractCodeBlocks(displayAnswer) else emptyList()
@@ -114,13 +114,12 @@ fun ChatMessageBubble(
                     }
                 }
 
-                // Блок размышлений модели (скрывается при выключенном режиме размышления)
-                if (showThinking && !isUser && parsed.thinkingText != null) {
+                // Блок размышлений модели остаётся доступным независимо от настройки Thinking.
+                if (!isUser && parsed.thinkingText != null) {
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 6.dp)
-                            .clickable { isThoughtExpanded = !isThoughtExpanded },
+                            .padding(bottom = 6.dp),
                         shape = RoundedCornerShape(8.dp),
                         colors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f)
@@ -128,7 +127,9 @@ fun ChatMessageBubble(
                     ) {
                         Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { isThoughtExpanded = !isThoughtExpanded },
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -153,7 +154,7 @@ fun ChatMessageBubble(
                                     color = MaterialTheme.colorScheme.primary
                                 )
                             }
-                            if (isThoughtExpanded || (parsed.isStillThinking && displayAnswer.isEmpty())) {
+                            if (isThoughtExpanded) {
                                 Spacer(modifier = Modifier.height(4.dp))
                                 SelectionContainer {
                                     Text(
@@ -171,9 +172,9 @@ fun ChatMessageBubble(
                 }
 
                 // Текст сообщения
-                if (displayAnswer.isNotEmpty() || (!(showThinking && parsed.isStillThinking) && !parsed.isPreparingToolCall && parsed.agentStepsText == null)) {
+                if (displayAnswer.isNotEmpty() || (!parsed.isStillThinking && !parsed.isPreparingToolCall && parsed.agentStepsText == null)) {
                     SelectionContainer {
-                        val showCursor = message.isStreaming && displayAnswer.isEmpty() && !(showThinking && parsed.isStillThinking) && !parsed.isPreparingToolCall
+                        val showCursor = message.isStreaming && displayAnswer.isEmpty() && !parsed.isStillThinking && !parsed.isPreparingToolCall
                         Text(
                             text = if (showCursor) "▌" else displayAnswer,
                             style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),

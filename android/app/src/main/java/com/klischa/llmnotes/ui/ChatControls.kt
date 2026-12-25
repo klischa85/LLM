@@ -285,9 +285,9 @@ fun SystemPromptCard(uiState: UiState, viewModel: LLMViewModel) {
                     )
                     Text(
                         text = if (uiState.thinkingEnabled) {
-                            "Модель может размышлять в скрываемом блоке перед ответом"
+                            "Генерация рассуждений включена; блок свёрнут в сообщении"
                         } else {
-                            "Отключено: прямые быстрые ответы без блока рассуждений"
+                            "Генерация выключена; ранее полученные рассуждения остаются доступны"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

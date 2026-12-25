@@ -13,6 +13,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -31,6 +32,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -127,6 +129,9 @@ fun QuickPromptDialogContent(
 
     var inputText by remember { mutableStateOf("") }
     var responseText by remember { mutableStateOf("") }
+    var responseReasoning by remember { mutableStateOf<String?>(null) }
+    var isReasoningExpanded by remember { mutableStateOf(false) }
+    var isReasoningStreaming by remember { mutableStateOf(false) }
     var isGenerating by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("") }
     var currentJob by remember { mutableStateOf<Job?>(null) }
@@ -176,6 +181,7 @@ fun QuickPromptDialogContent(
         currentJob?.cancel()
         currentJob = null
         isGenerating = false
+        isReasoningStreaming = false
         statusText = "Остановлено"
     }
 
@@ -396,6 +402,9 @@ fun QuickPromptDialogContent(
                         cancelRequested.set(false)
                         isGenerating = true
                         responseText = ""
+                        responseReasoning = null
+                        isReasoningExpanded = false
+                        isReasoningStreaming = false
                         statusText = "Генерация ответа..."
 
                         currentJob = coroutineScope.launch(Dispatchers.IO) {
@@ -456,15 +465,10 @@ fun QuickPromptDialogContent(
                                             responseBuilder.append(token)
                                             val cur = ThoughtParser.cleanStopTokens(responseBuilder.toString())
                                             val parsed = ThoughtParser.parse(cur, isStreaming = true)
-                                            val preview = if (parsed.answerText.isNotBlank()) {
-                                                parsed.answerText
-                                            } else if (thinkingEnabled && (parsed.isStillThinking || parsed.thinkingText != null)) {
-                                                "💭 Размышляет..."
-                                            } else {
-                                                cur
-                                            }
                                             coroutineScope.launch(Dispatchers.Main) {
-                                                responseText = preview
+                                                responseText = parsed.answerText
+                                                responseReasoning = parsed.thinkingText
+                                                isReasoningStreaming = parsed.isStillThinking
                                             }
                                         },
                                         isCancelled = { cancelRequested.get() }
@@ -488,9 +492,10 @@ fun QuickPromptDialogContent(
                                             }
                                             val cur = ThoughtParser.cleanStopTokens(responseBuilder.toString())
                                             val parsed = ThoughtParser.parse(cur, isStreaming = true)
-                                            val preview = if (parsed.answerText.isNotBlank()) parsed.answerText else "💭 Размышляет..."
                                             coroutineScope.launch(Dispatchers.Main) {
-                                                responseText = preview
+                                                responseText = parsed.answerText
+                                                responseReasoning = parsed.thinkingText
+                                                isReasoningStreaming = parsed.isStillThinking
                                             }
                                         }
                                         LlamaBridge.nativeGenerate(
@@ -512,13 +517,22 @@ fun QuickPromptDialogContent(
                                 if (didRunInference) {
                                     val cleaned = ThoughtParser.cleanStopTokens(responseBuilder.toString())
                                     val parsedFinal = ThoughtParser.parse(cleaned, isStreaming = false)
-                                    val finalResp = parsedFinal.answerText.ifBlank { parsedFinal.thinkingText ?: cleaned }
+                                    // Widget behavior remains unchanged; the dialog separates
+                                    // the visible answer from the collapsible reasoning block.
+                                    val finalResp = parsedFinal.answerText.ifBlank {
+                                        parsedFinal.thinkingText ?: cleaned
+                                    }
+                                    val finalAnswer = parsedFinal.answerText.ifBlank {
+                                        if (parsedFinal.thinkingText == null) cleaned else ""
+                                    }
                                     val wasCancelled = cancelRequested.get()
 
                                     withContext(Dispatchers.Main) {
                                         isGenerating = false
-                                        if (finalResp.isNotBlank()) {
-                                            responseText = finalResp
+                                        isReasoningStreaming = false
+                                        responseReasoning = parsedFinal.thinkingText
+                                        if (finalAnswer.isNotBlank()) {
+                                            responseText = finalAnswer
                                         }
                                         statusText = if (wasCancelled) "Остановлено" else "Готово"
                                         if (finalResp.isNotBlank()) {
@@ -563,6 +577,63 @@ fun QuickPromptDialogContent(
                         Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Отправить")
+                    }
+                }
+
+                // Размышления не скрываются настройкой Thinking и сворачиваются отдельно от ответа.
+                val reasoning = responseReasoning
+                if (reasoning != null) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Column {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { isReasoningExpanded = !isReasoningExpanded }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = if (isReasoningStreaming) "💭 Размышление..." else "💭 Рассуждения",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    if (isReasoningStreaming) {
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(12.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = if (isReasoningExpanded) "Свернуть ▲" else "Раскрыть ▼",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            if (isReasoningExpanded) {
+                                SelectionContainer {
+                                    Text(
+                                        text = reasoning,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                        style = MaterialTheme.typography.bodySmall.copy(fontStyle = FontStyle.Italic),
+                                        lineHeight = 18.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                            }
+                        }
                     }
                 }
 
