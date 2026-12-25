@@ -4,7 +4,9 @@
 в полноценный агент в духе OpenCode.
 
 **Статус:** Этап 6 выполнен в ветке `arena/4a55fab9-llm` (CI зелёный: подписанный
-release APK собран, run 51726171248); следующий — Этап 7 (разбиение UI).
+release APK собран, run 51726171248). Структурный перенос UI Этапа 7 завершён
+(CI зелёный, run 51727176992); `TodoSheet` как новый UI не добавлялся, поскольку
+в исходном интерфейсе его не было. Следующий этап — Этап 8 (наблюдаемость).
 
 ## 1. Главный вывод
 
@@ -261,3 +263,23 @@ _Критерий: APK собирается в CI, чат работает ка�
 - Проверка: статические assertions, `git diff --check` и баланс скобок; `build-signed`
   (workflow_dispatch) зелёный, run `51726171248`, signed release APK собран и
   сертификат проверен. Локальной Android toolchain в песочнице нет.
+
+
+### Этап 7 — UI (структурный перенос, без изменения поведения)
+
+- `ChatScreen.kt` разбит на focused-файлы: `ChatList.kt` (список сообщений,
+  auto-scroll и пустое состояние), `MessageBubble.kt` (сообщение и rollback),
+  `InputBar.kt` (quick prompts, очередь и поле ввода), `ToolCallCard.kt`
+  (approval и активный статус инструмента), `PermissionDialog.kt`,
+  `ProviderSettingsDialog.kt`, `ChatControls.kt` и `TraceSheet.kt`.
+- Сигнатуры существующих composables и callbacks сохранены; тела перенесены
+  без изменения логики. `ChatScreen` остался orchestration(screen) и теперь
+  содержит около 480 строк вместо примерно 3000. `TraceSheet.kt` содержит
+  существующий agent-steps UI; новая observability-панель Этапа 8 не добавлена.
+- В исходном `ChatScreen.kt` и `ui/` не было `TodoSheet`. Поскольку этот этап
+  выполняется как перенос без новой функциональности, новый todo-интерфейс не
+  выдумывался: персистентное состояние задач остаётся реализованным в Этапе 3.
+- Проверка: `git diff --check`, баланс скобок и проверка всех 15 исходных
+  composables; `build-signed` (workflow_dispatch) зелёный, run `51727176992`,
+  signed release APK собран и сертификат проверен. Device runtime test не
+  выполнялся; локальной Android toolchain в песочнице нет.
