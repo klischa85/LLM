@@ -54,7 +54,9 @@ data class AgentToolResult(
     val ok: Boolean,
     val summary: String,
     val output: String,
-    val imageDataUrl: String? = null
+    val imageDataUrl: String? = null,
+    /** App-private full output retained when the inline V2 excerpt was truncated. */
+    val outputPath: String? = null
 )
 
 enum class ToolApprovalDecision {
@@ -923,8 +925,11 @@ ${todoRule}- После получения <tool_result> проанализир�
         context: Context,
         call: AgentToolCall,
         chatId: String = "",
-        delegateHandler: (suspend (AgentToolCall) -> AgentToolResult)? = null
+        delegateHandler: (suspend (AgentToolCall) -> AgentToolResult)? = null,
+        /** Null keeps the legacy tool-specific output cap. */
+        outputMaxChars: Int? = null
     ): AgentToolResult {
+        val maxOutputChars = outputMaxChars ?: MAX_OUTPUT_CHARS
         return try {
             when (call.tool) {
                 "delegate_task" -> delegateHandler?.invoke(call) ?: AgentToolResult(
@@ -934,16 +939,16 @@ ${todoRule}- После получения <tool_result> проанализир�
                     output = "Запустите delegate_task через LLMViewModel с настройками субагента."
                 )
                 "todo_write" -> execTodoWrite(context, call.args, chatId)
-                "list_dir" -> execListDir(call.args)
-                "read_file" -> execReadFile(context, call.args)
-                "search_files" -> execSearchFiles(call.args)
+                "list_dir" -> execListDir(call.args, maxOutputChars)
+                "read_file" -> execReadFile(context, call.args, maxOutputChars)
+                "search_files" -> execSearchFiles(call.args, maxOutputChars)
                 "file_info" -> execFileInfo(call.args)
                 "mkdir" -> execMkdir(call.args)
                 "write_file" -> execWriteFile(context, call.args)
                 "edit_file" -> execEditFile(context, call.args)
                 "move_file" -> execMoveFile(context, call.args)
                 "delete_file" -> execDeleteFile(context, call.args)
-                "run_termux" -> execRunTermux(context, call.args)
+                "run_termux" -> execRunTermux(context, call.args, maxOutputChars)
                 "mcp_call" -> execMcpCall(context, call.args)
                 "browser_search" -> execBrowserSearch(context, call.args)
                 "browser_open" -> execBrowserOpen(context, call.args)
@@ -1232,7 +1237,7 @@ ${todoRule}- После получения <tool_result> проанализир�
     // Реализация 10 инструментов
     // =========================================================================
 
-    private fun execListDir(args: JSONObject): AgentToolResult {
+    private fun execListDir(args: JSONObject, maxOutputChars: Int): AgentToolResult {
         val pathArg = args.optString("path", "")
         val recursive = args.optBoolean("recursive", false)
         val maxEntries = args.optInt("max_entries", 100).coerceIn(1, 300)
@@ -1281,12 +1286,12 @@ ${todoRule}- После получения <tool_result> проанализир�
             append("Содержимое ${dir.absolutePath} (элементов: ${lines.size}${if (truncated) ", показаны первые $maxEntries" else ""}):\n")
             if (lines.isEmpty()) append("(папка пуста)")
             else append(lines.joinToString("\n"))
-        }.take(MAX_OUTPUT_CHARS)
+        }.take(maxOutputChars)
 
         return AgentToolResult("list_dir", true, "📂 ${dir.name.ifBlank { "/sdcard" }} (${lines.size} шт.)", body)
     }
 
-    private fun execReadFile(context: Context, args: JSONObject): AgentToolResult {
+    private fun execReadFile(context: Context, args: JSONObject, maxOutputChars: Int): AgentToolResult {
         val pathArg = args.optString("path", "")
         val offset = args.optInt("offset", 1).coerceAtLeast(1)
         val limit = args.optInt("limit", 250).coerceIn(1, 2000)
@@ -1315,15 +1320,15 @@ ${todoRule}- После получения <tool_result> проанализир�
                 if (endIdx < allLines.size) {
                     append("\n[...ещё ${allLines.size - endIdx} строк; вызовите read_file с offset=${endIdx + 1}...]")
                 }
-            }.take(MAX_OUTPUT_CHARS)
+            }.take(maxOutputChars)
         } else {
-            "Файл: ${file.absolutePath} (${parsed.summaryBadge})\n\n${parsed.content}".take(MAX_OUTPUT_CHARS)
+            "Файл: ${file.absolutePath} (${parsed.summaryBadge})\n\n${parsed.content}".take(maxOutputChars)
         }
 
         return AgentToolResult("read_file", true, "📄 Прочитан ${file.name}", output)
     }
 
-    private fun execSearchFiles(args: JSONObject): AgentToolResult {
+    private fun execSearchFiles(args: JSONObject, maxOutputChars: Int): AgentToolResult {
         val pathArg = args.optString("path", "")
         val query = args.optString("query", "").trim()
         val contentSearch = args.optBoolean("content_search", false)
@@ -1383,7 +1388,7 @@ ${todoRule}- После получения <tool_result> проанализир�
             append("Поиск '$query' в ${rootDir.absolutePath} (проверено: $visited, найдено: ${matches.size}):\n")
             if (matches.isEmpty()) append("Совпадений не найдено.")
             else append(matches.joinToString("\n"))
-        }.take(MAX_OUTPUT_CHARS)
+        }.take(maxOutputChars)
 
         return AgentToolResult("search_files", true, "🔍 Найдено: ${matches.size} по «$query»", out)
     }
@@ -1612,7 +1617,7 @@ ${todoRule}- После получения <tool_result> проанализир�
         return AgentToolResult("delete_file", false, "Не удалось удалить", "Не удалось удалить '${target.absolutePath}'.")
     }
 
-    private suspend fun execRunTermux(context: Context, args: JSONObject): AgentToolResult {
+    private suspend fun execRunTermux(context: Context, args: JSONObject, maxOutputChars: Int): AgentToolResult {
         val command = args.optString("command", "").trim()
         if (command.isEmpty()) {
             return AgentToolResult("run_termux", false, "Пустая команда", "Параметр 'command' обязателен для run_termux.")
@@ -1633,6 +1638,8 @@ ${todoRule}- После получения <tool_result> проанализир�
             timeoutSeconds = timeoutSec
         )
 
+        val stdoutMaxChars = if (maxOutputChars > MAX_OUTPUT_CHARS) maxOutputChars else 12_000
+        val stderrMaxChars = if (maxOutputChars > MAX_OUTPUT_CHARS) maxOutputChars else 6_000
         val output = buildString {
             append("Команда Termux: $command\n")
             append("Каталог: $normalizedWorkdir\n")
@@ -1641,17 +1648,17 @@ ${todoRule}- После получения <tool_result> проанализир�
                 append("Ошибка Termux: ${res.errorMessage}\n")
             }
             if (res.stdout.isNotBlank()) {
-                append("\nSTDOUT:\n${res.stdout.take(12_000)}")
-                if (res.stdout.length > 12_000) append("\n[...stdout обрезан...]")
+                append("\nSTDOUT:\n${res.stdout.take(stdoutMaxChars)}")
+                if (res.stdout.length > stdoutMaxChars) append("\n[...stdout обрезан...]")
             }
             if (res.stderr.isNotBlank()) {
-                append("\nSTDERR:\n${res.stderr.take(6_000)}")
-                if (res.stderr.length > 6_000) append("\n[...stderr обрезан...]")
+                append("\nSTDERR:\n${res.stderr.take(stderrMaxChars)}")
+                if (res.stderr.length > stderrMaxChars) append("\n[...stderr обрезан...]")
             }
             if (res.stdout.isBlank() && res.stderr.isBlank() && res.errorMessage.isNullOrBlank()) {
                 append("\n(команда завершилась без вывода)")
             }
-        }.take(MAX_OUTPUT_CHARS)
+        }.take(maxOutputChars)
 
         val shortCmd = command.lineSequence().firstOrNull()?.take(36) ?: "cmd"
         val summary = if (res.success) {

@@ -95,7 +95,12 @@ data class AgentEngineConfig(
     /** Таймаут фактического выполнения инструмента; ожидание одобрения не включено. */
     val toolTimeoutMs: Long = 30_000L,
     /** Optional allowlist used by restricted subagent sessions. Null means all tools. */
-    val allowedToolNames: Set<String>? = null
+    val allowedToolNames: Set<String>? = null,
+    /**
+     * OpenCode V2 policy for the cloud primary agent. Null preserves the legacy
+     * local/subagent behavior, including their fixed step and token budgets.
+     */
+    val openCodeLimits: OpenCodeLimits? = null
 ) {
     /** Central execution guard; native calls and text fallback both honor it. */
     val toolExecutionEnabled: Boolean
@@ -112,7 +117,9 @@ data class AgentRunResult(
     val totalTokens: Int,
     val steps: List<com.klischa.llmnotes.AgentStepLog>,
     val cancelled: Boolean,
-    val stopReason: AgentStopReason? = null
+    val stopReason: AgentStopReason? = null,
+    /** True when this run produced a compacted history that the caller should persist. */
+    val compactionApplied: Boolean = false
 )
 
 /**
@@ -158,6 +165,8 @@ object AgentEngine {
         var tokenLimitReached = false
         var lastCallSignature: String? = null
         var consecutiveIdenticalCalls = 0
+        var compactionApplied = false
+        var skipAutoCompactionOnce = false
 
         fun tokenBudgetExhausted(): Boolean =
             config.maxTokens > 0 && totalTokens >= config.maxTokens
@@ -192,16 +201,29 @@ object AgentEngine {
                 return true
             }
             if (!config.agentEnabled) return false
-            val historyForBudget = session.history()
-            val capabilities = modelClient.capabilities
-            if (!ContextBuilder.shouldCompact(
-                    historyForBudget,
-                    capabilities.contextWindowTokens,
-                    capabilities.reservedOutputTokens
-                )
-            ) {
+            // OpenCode does not immediately compact the checkpoint it just wrote.
+            // Consume one check so the rebuilt request gets a chance to run.
+            if (skipAutoCompactionOnce) {
+                skipAutoCompactionOnce = false
                 return false
             }
+            val historyForBudget = session.history()
+            val capabilities = modelClient.capabilities
+            val openCodeLimits = config.openCodeLimits
+            val shouldCompact = if (openCodeLimits != null) {
+                OpenCodeLimits.shouldCompact(
+                    estimatedTokens = ContextBuilder.estimateRequestTokens(historyForBudget, tools),
+                    windowTokens = capabilities.compactionWindowTokens,
+                    limits = openCodeLimits,
+                )
+            } else {
+                ContextBuilder.shouldCompact(
+                    historyForBudget,
+                    capabilities.contextWindowTokens,
+                    capabilities.reservedOutputTokens,
+                )
+            }
+            if (!shouldCompact) return false
 
             // Summary идёт напрямую через ModelClient, поэтому компакция не рекурсивна.
             sink.onStatus("Агент компактирует контекст...")
@@ -209,7 +231,8 @@ object AgentEngine {
                 messages = historyForBudget,
                 modelClient = modelClient,
                 isCancelled = { generationCancelled() },
-                acceptToken = { accountToken() }
+                acceptToken = { accountToken() },
+                openCodeLimits = openCodeLimits,
             )
             // Принятые куски уже учтены accountToken; tokensUsed не прибавляем повторно.
             if (compaction.cancelled) {
@@ -221,7 +244,11 @@ object AgentEngine {
                 markTokenLimit()
                 return true
             }
-            if (compaction.compacted) session.replaceHistory(compaction.history)
+            if (compaction.compacted) {
+                session.replaceHistory(compaction.history)
+                compactionApplied = true
+                skipAutoCompactionOnce = true
+            }
             return isCancelled()
         }
 
@@ -242,9 +269,19 @@ object AgentEngine {
             messages: List<ApiChatMessage>,
             tools: List<ToolDefinition>,
             builder: StringBuilder,
-            priorContinuationPrefix: String
+            priorContinuationPrefix: String,
+            outputHeadroom: Double = OpenCodeLimits.WINDOW_HEADROOM,
         ): ModelStreamResult {
             return try {
+                val capabilities = modelClient.capabilities
+                val maxTokens = config.openCodeLimits?.let {
+                    OpenCodeLimits.outputTokenLimit(
+                        contextWindowTokens = capabilities.contextLimitTokens,
+                        outputTokens = capabilities.contextOutputTokens,
+                        estimatedInputTokens = ContextBuilder.estimateRequestTokens(messages, tools),
+                        headroom = outputHeadroom,
+                    )
+                }
                 modelClient.stream(
                     messages = messages,
                     tools = tools,
@@ -254,7 +291,8 @@ object AgentEngine {
                             publishLive(builder, priorContinuationPrefix)
                         }
                     },
-                    isCancelled = { generationCancelled() }
+                    isCancelled = { generationCancelled() },
+                    maxTokens = maxTokens,
                 )
             } catch (e: Exception) {
                 // Некоторые клиенты бросают CancellationException при callback cancellation.
@@ -265,6 +303,15 @@ object AgentEngine {
 
         fun callSignature(call: AgentToolCall): String =
             call.tool + "\u0000" + call.args.toString()
+
+        fun traceOutput(text: String): String {
+            val limits = config.openCodeLimits
+            return if (limits != null) {
+                OpenCodeLimits.utf8Prefix(text, limits.toolOutputMaxBytes)
+            } else {
+                text.take(4_000)
+            }
+        }
 
         fun resetRepeatGuard() {
             lastCallSignature = null
@@ -300,7 +347,7 @@ object AgentEngine {
                         status = "denied",
                         summary = result.summary,
                         argsPreview = AgentTools.formatArgsForDisplay(call).take(2000),
-                        output = result.output.take(4000),
+                        output = traceOutput(result.output),
                         reasoning = reasoningText,
                         tokens = tokens,
                         modelStep = modelStep
@@ -332,7 +379,29 @@ object AgentEngine {
             return null
         }
 
-        for (step in 1..config.maxSteps) {
+        // OpenCode's optional steps field is the actual run boundary. Keep the
+        // legacy config.maxSteps for local/subagent runs, but do not let a caller's
+        // smaller legacy value accidentally truncate a V2 run.
+        val openCodeStepBudget = config.openCodeLimits?.steps
+        val stepBudget = when {
+            !config.agentEnabled -> config.maxSteps
+            config.openCodeLimits != null -> openCodeStepBudget ?: Int.MAX_VALUE
+            else -> config.maxSteps
+        }
+        // An unset OpenCode steps field is unbounded, not a request to allocate
+        // or iterate an Int.MAX_VALUE range. Keep the sequence lazy and preserve
+        // the legacy range (including its zero/negative empty-range behavior).
+        val stepSequence = if (config.agentEnabled && config.openCodeLimits != null &&
+            openCodeStepBudget == null
+        ) {
+            generateSequence(1) { current ->
+                if (current == Int.MAX_VALUE) null else current + 1
+            }
+        } else {
+            (1..stepBudget).asSequence()
+        }
+
+        for (step in stepSequence) {
             if (compactHistoryIfNeeded()) break
 
             // Compaction has its own model calls; only tokens from this model turn
@@ -346,9 +415,19 @@ object AgentEngine {
 
             // onToken передаётся внутри streamModel явно, чтобы trailing lambda
             // не привязалась к isCancelled.
+            val openCodeLastStep = OpenCodeLimits.isLastStep(step, openCodeStepBudget)
+            val requestMessages = if (openCodeLastStep) {
+                session.history() + ApiChatMessage("assistant", OpenCodeLimits.LAST_STEP_PROMPT)
+            } else {
+                session.history()
+            }
+            // OpenCode still advertises tools on the last step; its execution
+            // boundary rejects calls instead. Keep the schemas and disable the
+            // executor below, just like the runner's lastStep flag.
+            val requestTools = tools
             val outcome = streamModel(
-                messages = session.history(),
-                tools = tools,
+                messages = requestMessages,
+                tools = requestTools,
                 builder = stepBuilder,
                 priorContinuationPrefix = priorContinuationPrefix
             )
@@ -368,7 +447,7 @@ object AgentEngine {
                 break
             }
 
-            val extraction = if (config.toolExecutionEnabled && !isCancelled()) {
+            val extraction = if (config.toolExecutionEnabled && !isCancelled() && !openCodeLastStep) {
                 AgentTools.extractToolCallsDetailed(stepRaw)
             } else {
                 com.klischa.llmnotes.ToolCallExtraction(emptyList())
@@ -376,7 +455,7 @@ object AgentEngine {
             // Native tool_calls are authoritative; textual <tool_call> is the
             // fallback. PLAN never enters either path, even if a provider returns
             // an unsolicited native call.
-            val toolCalls = if (!config.toolExecutionEnabled || isCancelled()) {
+            val toolCalls = if (!config.toolExecutionEnabled || isCancelled() || openCodeLastStep) {
                 emptyList()
             } else when {
                 config.supportsNativeToolCalls && outcome.nativeToolCalls.isNotEmpty() ->
@@ -403,7 +482,7 @@ object AgentEngine {
                         tool = "model",
                         status = "ok",
                         summary = modelSummary,
-                        output = parsedStepForTrace.answerText.ifBlank { stepRaw }.take(4000),
+                        output = traceOutput(parsedStepForTrace.answerText.ifBlank { stepRaw }),
                         durationMs = modelStepDurationMs,
                         reasoning = stepReasoning,
                         tokens = modelStepTokens,
@@ -431,7 +510,7 @@ object AgentEngine {
                     break
                 }
 
-                if (step < config.maxSteps) {
+                if (step < stepBudget) {
                     val executedBatch = if (allowedToolCalls.isEmpty()) {
                         AgentToolBatchResult("")
                     } else {
@@ -498,12 +577,13 @@ object AgentEngine {
                     )
                     // Локальный контур сохраняет свой более строгий лимит 4000;
                     // облачный получает общий лимит 8000 символов на результат.
-                    val observationLimit = config.observationMaxChars
-                        ?: ContextBuilder.DEFAULT_TOOL_RESULT_MAX_CHARS
-                    val observation = ContextBuilder.truncateToolObservations(
-                        batch.observation,
-                        observationLimit
-                    )
+                    val observation = config.openCodeLimits?.let { limits ->
+                        ContextBuilder.truncateToolObservationsWithOpenCode(batch.observation, limits)
+                    } ?: run {
+                        val observationLimit = config.observationMaxChars
+                            ?: ContextBuilder.DEFAULT_TOOL_RESULT_MAX_CHARS
+                        ContextBuilder.truncateToolObservations(batch.observation, observationLimit)
+                    }
                     session.addHistory(
                         ApiChatMessage(
                             role = "user",
@@ -527,7 +607,7 @@ object AgentEngine {
                         AgentTools.buildAssistantTurnForHistory(stepRaw, toolCalls)
                     )
                 )
-                session.addHistory(ApiChatMessage("user", config.stepLimitPrompt(config.maxSteps)))
+                session.addHistory(ApiChatMessage("user", config.stepLimitPrompt(stepBudget)))
                 if (compactHistoryIfNeeded()) break
                 sink.onStatus("Агент формирует итог...")
                 val summaryBuilder = StringBuilder()
@@ -537,7 +617,8 @@ object AgentEngine {
                     messages = session.history(),
                     tools = emptyList(),
                     builder = summaryBuilder,
-                    priorContinuationPrefix = ""
+                    priorContinuationPrefix = "",
+                    outputHeadroom = 0.0,
                 )
                 val summaryTokens = (totalTokens - summaryTokensBefore).coerceAtLeast(0)
                 val summaryDurationMs = System.currentTimeMillis() - summaryStartedAt
@@ -554,7 +635,7 @@ object AgentEngine {
                             tool = "model",
                             status = "ok",
                             summary = "Итоговый summary после лимита шагов ($step)",
-                            output = finalStepText.take(4000),
+                            output = traceOutput(finalStepText),
                             durationMs = summaryDurationMs,
                             tokens = summaryTokens,
                             modelStep = step
@@ -570,7 +651,7 @@ object AgentEngine {
 
             // Инструменты не извлечены — проверяем, не произошла ли ложная остановка
             // (битый <tool_call>, пустой ответ после </think> или обрыв по length).
-            if (config.agentEnabled && !isCancelled() && step < config.maxSteps) {
+            if (config.agentEnabled && !isCancelled() && step < stepBudget) {
                 val parsedStep = parsedStepForTrace
 
                 if (config.toolExecutionEnabled && extraction.hadMalformedAttempt &&
@@ -617,7 +698,7 @@ object AgentEngine {
                 }
             }
 
-            if (step >= config.maxSteps && stopReason == null) {
+            if (step >= stepBudget && stopReason == null) {
                 val parsedFinal = ThoughtParser.parse(stepRaw, isStreaming = false)
                 if (extraction.hadMalformedAttempt || parsedFinal.answerText.isBlank()) {
                     stopReason = AgentStopReason.STEP_LIMIT
@@ -625,7 +706,7 @@ object AgentEngine {
             }
             break
         }
-        if (config.maxSteps <= 0 && stopReason == null) {
+        if (stepBudget <= 0 && stopReason == null) {
             stopReason = AgentStopReason.STEP_LIMIT
         }
 
@@ -646,7 +727,8 @@ object AgentEngine {
             totalTokens = totalTokens,
             steps = session.steps(),
             cancelled = cancelled,
-            stopReason = if (cancelled) null else stopReason
+            stopReason = if (cancelled) null else stopReason,
+            compactionApplied = compactionApplied
         )
     }
 

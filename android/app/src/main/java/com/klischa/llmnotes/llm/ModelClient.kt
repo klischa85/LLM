@@ -29,7 +29,9 @@ interface ModelClient {
         messages: List<ApiChatMessage>,
         tools: List<ToolDefinition> = emptyList(),
         onToken: (String) -> Unit,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        /** Optional per-request output cap; null preserves the provider default. */
+        maxTokens: Int? = null
     ): ModelStreamResult
 }
 
@@ -57,7 +59,14 @@ data class ModelCapabilities(
     val historyLimit: Int = 10,
     /** Консервативный бюджет контекста для эвристики chars/4 (Этап 4). */
     val contextWindowTokens: Int = 32_768,
-    /** Максимальный ответ, который нужно оставить в контекстном окне. */
+    /** Optional provider limits used by the OpenCode V2 policy. */
+    /** Actual catalog context limit (`limit.context`), not the legacy fallback. */
+    val contextLimitTokens: Int? = null,
+    val contextInputWindowTokens: Int? = null,
+    val contextOutputTokens: Int? = null,
+    /** True when the catalog reported either a real context or input window. */
+    val contextWindowMetadataKnown: Boolean = false,
+    /** Legacy reserve for non-V2 contours; V2 computes its own reserve/output limit. */
     val reservedOutputTokens: Int = 8_192,
     val compactSkills: Boolean = false,
     val observationMaxChars: Int? = null,
@@ -66,7 +75,16 @@ data class ModelCapabilities(
     val recovery: RecoveryPrompts = RecoveryPrompts.cloud(),
     /** Общий лимит генерации одного агентного запуска; 0 или отрицательное — без лимита. */
     val maxRunTokens: Int = 8_192
-)
+) {
+    /** Effective input window: input is capped by context when both are known. */
+    val compactionWindowTokens: Int?
+        get() = if (!contextWindowMetadataKnown) {
+            null
+        } else {
+            val context = contextLimitTokens ?: contextWindowTokens
+            contextInputWindowTokens?.let { minOf(it, context) } ?: context
+        }
+}
 
 /**
  * Тексты восстановления после ложной остановки шага (битый `<tool_call>`,

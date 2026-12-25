@@ -42,8 +42,10 @@ class LocalLlamaClient(
         // Нативные tools локальная модель не поддерживает: только текстовый <tool_call>.
         @Suppress("UNUSED_PARAMETER") tools: List<ToolDefinition>,
         onToken: (String) -> Unit,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        maxTokens: Int?
     ): ModelStreamResult {
+        require(maxTokens == null || maxTokens > 0) { "maxTokens must be positive" }
         val formattedPrompt = LlamaBridge.nativeFormatChat(
             messages.map { it.role }.toTypedArray(),
             messages.map { it.content }.toTypedArray()
@@ -52,7 +54,7 @@ class LocalLlamaClient(
 
         LlamaBridge.nativeGenerate(
             formattedPrompt,
-            2048,
+            maxTokens ?: 2_048,
             temperature,
             topP,
             LlamaBridge.TokenCallback { tokenPiece ->

@@ -30,50 +30,118 @@ object Compactor {
     private const val MAX_TRANSCRIPT_CHARS = 24_000
     private const val MIN_SUMMARY_CHARS = 1_000
     private const val MAX_SUMMARY_CHARS = 6_000
+    /** OpenCode uses this only to size a compaction request when metadata is unknown. */
+    private const val UNKNOWN_WINDOW_TOKENS = 200_000
 
     suspend fun compact(
         messages: List<ApiChatMessage>,
         modelClient: ModelClient,
         isCancelled: () -> Boolean,
         /** Возвращает false, когда внешний budget токенов исчерпан. */
-        acceptToken: (String) -> Boolean = { true }
+        acceptToken: (String) -> Boolean = { true },
+        /** Null keeps the legacy fixed-tail behavior for local/subagent runs. */
+        openCodeLimits: OpenCodeLimits? = null,
     ): CompactionResult {
         val systemMessages = messages.filter { it.role == "system" }
         val conversation = messages.filter { it.role != "system" }
-        if (conversation.size <= RECENT_MESSAGES || isCancelled()) {
+        val previousSummary = systemMessages.firstNotNullOfOrNull { extractSummary(it.content) }
+        val recentMessages = if (openCodeLimits != null) {
+            OpenCodeLimits.recentMessagesForCompaction(
+                messages = conversation,
+                keepTokens = openCodeLimits.keepTokens,
+                hasPreviousSummary = previousSummary != null,
+            )
+        } else {
+            conversation.takeLast(RECENT_MESSAGES)
+        }
+        val oldMessages = if (recentMessages.isEmpty()) {
+            conversation
+        } else {
+            conversation.dropLast(recentMessages.size)
+        }
+        // With a previous summary, the complete recent tail can fit while the
+        // summary itself still needs replacing. In that case oldMessages is empty,
+        // but buildTranscript still has the previous summary to summarize.
+        val hasPreviousSummaryToCompact = openCodeLimits != null && previousSummary != null
+        if (conversation.isEmpty() || (oldMessages.isEmpty() && !hasPreviousSummaryToCompact) || isCancelled()) {
             return CompactionResult(messages, cancelled = isCancelled())
         }
 
-        val oldMessages = conversation.dropLast(RECENT_MESSAGES)
-        val recentMessages = conversation.takeLast(RECENT_MESSAGES)
-        val previousSummary = systemMessages.firstNotNullOfOrNull { extractSummary(it.content) }
-        val usableTokens = (
-            modelClient.capabilities.contextWindowTokens -
-                modelClient.capabilities.reservedOutputTokens
-            ).coerceAtLeast(1)
-        val transcriptMaxChars = (usableTokens * 2L)
-            .coerceIn(MIN_TRANSCRIPT_CHARS.toLong(), MAX_TRANSCRIPT_CHARS.toLong())
-            .toInt()
-        val summaryMaxChars = usableTokens.coerceIn(MIN_SUMMARY_CHARS, MAX_SUMMARY_CHARS)
-        val transcript = buildTranscript(oldMessages, previousSummary, transcriptMaxChars)
+        val capabilities = modelClient.capabilities
+        val contextWindow = if (openCodeLimits != null) {
+            // Unknown windows never auto-trigger in AgentEngine. When a manual or
+            // overflow compaction is requested anyway, OpenCode sizes against 200k.
+            capabilities.compactionWindowTokens ?: UNKNOWN_WINDOW_TOKENS
+        } else {
+            capabilities.contextWindowTokens
+        }
+        val usableTokens = if (openCodeLimits != null) {
+            OpenCodeLimits.compactionCeiling(contextWindow, openCodeLimits)
+                ?: (contextWindow.toLong() - OpenCodeLimits.defaultReserve(contextWindow, openCodeLimits))
+                .coerceAtLeast(1L)
+        } else {
+            (contextWindow.toLong() - capabilities.reservedOutputTokens).coerceAtLeast(1L)
+        }
+        val transcriptMaxChars = if (openCodeLimits != null) {
+            // Three chars per estimated token leaves room for the summary
+            // prompt and provider overhead instead of imposing the legacy 24k
+            // character ceiling on large cloud windows.
+            (usableTokens * 3L)
+                .coerceIn(
+                    MIN_TRANSCRIPT_CHARS.toLong(),
+                    (OpenCodeLimits.OUTPUT_TOKEN_MAX.toLong() * 4L),
+                )
+                .toInt()
+        } else {
+            (usableTokens * 2L)
+                .coerceIn(MIN_TRANSCRIPT_CHARS.toLong(), MAX_TRANSCRIPT_CHARS.toLong())
+                .toInt()
+        }
+        val legacySummaryMaxChars = usableTokens.coerceIn(
+            MIN_SUMMARY_CHARS.toLong(),
+            MAX_SUMMARY_CHARS.toLong(),
+        ).toInt()
+        val transcript = buildTranscript(
+            oldMessages = oldMessages,
+            previousSummary = previousSummary,
+            maxChars = transcriptMaxChars,
+            preserveMessageContent = openCodeLimits != null,
+        )
+        val summaryMessages = listOf(
+            ApiChatMessage(
+                role = "system",
+                content = "Ты — компактор контекста агента. Сожми историю в краткую сводку " +
+                    "на русском языке: цель, ограничения, важные результаты и следующие шаги. " +
+                    "Не выполняй действия и не выдумывай факты, отсутствующие в истории."
+            ),
+            ApiChatMessage(
+                role = "user",
+                content = "Сожми следующую историю для продолжения работы агента:\n\n$transcript"
+            )
+        )
         val summaryBuilder = StringBuilder()
         var tokensUsed = 0
         var generatedSummary: String? = null
+        val maxTokens = openCodeLimits?.let {
+            OpenCodeLimits.summaryOutputTokenLimit(
+                contextWindowTokens = capabilities.contextLimitTokens,
+                outputTokens = capabilities.contextOutputTokens,
+                estimatedInputTokens = ContextBuilder.estimateRequestTokens(summaryMessages, emptyList()),
+                budgetTokens = usableTokens,
+            )
+        }
+        val summaryMaxChars = if (maxTokens != null) {
+            // The output limit is in tokens; the existing summary cap is in
+            // characters. Use the same approximate chars/token ratio without
+            // reintroducing the legacy 6k ceiling for V2.
+            maxTokens.coerceAtMost(Int.MAX_VALUE / 4) * 4
+        } else {
+            legacySummaryMaxChars
+        }
 
         try {
             modelClient.stream(
-                messages = listOf(
-                    ApiChatMessage(
-                        role = "system",
-                        content = "Ты — компактор контекста агента. Сожми историю в краткую сводку " +
-                            "на русском языке: цель, ограничения, важные результаты и следующие шаги. " +
-                            "Не выполняй действия и не выдумывай факты, отсутствующие в истории."
-                    ),
-                    ApiChatMessage(
-                        role = "user",
-                        content = "Сожми следующую историю для продолжения работы агента:\n\n$transcript"
-                    )
-                ),
+                messages = summaryMessages,
                 tools = emptyList(),
                 onToken = { piece ->
                     if (!isCancelled() && acceptToken(piece)) {
@@ -81,7 +149,8 @@ object Compactor {
                         summaryBuilder.append(piece)
                     }
                 },
-                isCancelled = isCancelled
+                isCancelled = isCancelled,
+                maxTokens = maxTokens,
             )
             if (!isCancelled()) {
                 val cleaned = ThoughtParser.cleanStopTokens(summaryBuilder.toString())
@@ -130,10 +199,38 @@ object Compactor {
         )
     }
 
+    /**
+     * Rebuilds a persisted checkpoint with the current system prompt. Old system
+     * instructions are intentionally not replayed; only their compaction summaries
+     * and the retained conversation are carried forward.
+     */
+    fun restoreHistory(
+        checkpoint: List<ApiChatMessage>,
+        systemPrompt: String,
+    ): List<ApiChatMessage> {
+        val summaries = checkpoint
+            .filter { it.role == "system" }
+            .mapNotNull { extractSummary(it.content) }
+            .filter { it.isNotBlank() }
+        val summaryBlock = summaries.joinToString("\n\n") { summary ->
+            "$SUMMARY_START\n$summary\n$SUMMARY_END"
+        }
+        val currentSystem = listOf(systemPrompt.trim(), summaryBlock)
+            .filter { it.isNotBlank() }
+            .joinToString("\n\n")
+        val restored = ArrayList<ApiChatMessage>(checkpoint.size + 1)
+        if (currentSystem.isNotBlank()) {
+            restored.add(ApiChatMessage("system", currentSystem))
+        }
+        restored.addAll(checkpoint.filter { it.role != "system" })
+        return restored
+    }
+
     private fun buildTranscript(
         oldMessages: List<ApiChatMessage>,
         previousSummary: String?,
-        maxChars: Int
+        maxChars: Int,
+        preserveMessageContent: Boolean = false,
     ): String {
         val transcript = buildString {
             if (!previousSummary.isNullOrBlank()) {
@@ -143,8 +240,13 @@ object Compactor {
             }
             for (message in oldMessages) {
                 append(message.role).append(":\n")
-                // Изображения в summary не переносим: base64 только съел бы бюджет.
-                append(ContextBuilder.truncateText(message.content, 4_000))
+                // Images are not copied into the summary: base64 would only eat
+                // the budget. V2 keeps message text intact until the transcript
+                // budget is applied; legacy keeps its 4k per-message cap.
+                append(
+                    if (preserveMessageContent) message.content
+                    else ContextBuilder.truncateText(message.content, 4_000)
+                )
                 append("\n\n")
             }
         }

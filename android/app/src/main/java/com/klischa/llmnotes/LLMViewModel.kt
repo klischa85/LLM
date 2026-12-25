@@ -9,6 +9,7 @@ import android.provider.OpenableColumns
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.klischa.llmnotes.agent.AgentCompactionCheckpointStore
 import com.klischa.llmnotes.agent.AgentEngine
 import com.klischa.llmnotes.agent.AgentEngineConfig
 import com.klischa.llmnotes.agent.AgentStepLimit
@@ -18,6 +19,8 @@ import com.klischa.llmnotes.agent.AgentSession
 import com.klischa.llmnotes.agent.AgentStopReason
 import com.klischa.llmnotes.agent.AgentToolBatchResult
 import com.klischa.llmnotes.agent.AgentToolExecutor
+import com.klischa.llmnotes.agent.Compactor
+import com.klischa.llmnotes.agent.OpenCodeLimits
 import com.klischa.llmnotes.agent.SubagentRunner
 import com.klischa.llmnotes.api.ApiChatMessage
 import com.klischa.llmnotes.api.LLMProviderType
@@ -193,6 +196,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
     private val dbHelper = com.klischa.llmnotes.data.ChatDatabaseHelper(application)
+    private val compactionCheckpointStore = AgentCompactionCheckpointStore(application)
     private val permissionGate = PermissionGate()
     private var openPfd: ParcelFileDescriptor? = null
 
@@ -213,6 +217,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         private const val AGENT_TOOL_TIMEOUT_MS = 30_000L
         private const val MAX_CONSECUTIVE_IDENTICAL_CALLS = 3
         private const val MAX_CONSECUTIVE_RECOVERIES = 2
+        private const val TOOL_OUTPUT_RETENTION_MS = 7L * 24L * 60L * 60L * 1_000L
         private const val PREFS_NAME = "llm_app_prefs"
         private const val PREF_LAST_MODEL_PATH = "last_model_path"
         private const val PREF_LAST_MODEL_URI = "last_model_uri"
@@ -260,6 +265,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     init {
         loadChatSessions()
         initProviderSettings()
+        cleanupRetainedToolOutputs(File(getApplication().filesDir, "tool-output"))
     }
 
     private fun buildIdleStatus(state: UiState): String {
@@ -1143,6 +1149,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             stopGeneration()
         }
         dbHelper.deleteSession(chatId)
+        compactionCheckpointStore.clear(chatId)
         permissionGate.clearChat(chatId)
         val sessions = dbHelper.getAllSessions()
         if (sessions.isEmpty()) {
@@ -1834,6 +1841,14 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 conversationId = currentChatId
             )
 
+            // V2 applies only to the main cloud agent run. SubagentRunner builds
+            // its own config and deliberately leaves openCodeLimits null.
+            val openCodeLimits = if (agentEnabled && !modelClient.capabilities.isLocal) {
+                OpenCodeLimits.DEFAULT
+            } else {
+                null
+            }
+
             // Сохраняем сообщение пользователя в БД
             dbHelper.saveMessage(currentChatId, userMessage)
 
@@ -1849,8 +1864,26 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            // Собираем историю диалога (последние 10 сообщений; для локального GGUF — 6 для экономии контекста)
-            val historyForPrompt = previousMessages.takeLast(modelClient.capabilities.historyLimit)
+            // A checkpoint is valid only for the assistant message that produced
+            // it. This prevents an old compaction from being reused after rollback.
+            val restoredCompaction = if (openCodeLimits != null) {
+                compactionCheckpointStore.load(
+                    chatId = currentChatId,
+                    sourceMessageId = previousMessages.lastOrNull()?.id.orEmpty(),
+                )
+            } else {
+                null
+            }
+
+            // Keep the full transcript until Compactor can summarize the old
+            // part and retain a token-bounded tail. Dropping it here without a
+            // summary would cause the very context loss this policy is meant to
+            // prevent. Local GGUF retains its existing historyLimit behavior.
+            val historyForPrompt = when {
+                restoredCompaction != null -> emptyList<ChatMessage>()
+                openCodeLimits != null -> previousMessages
+                else -> previousMessages.takeLast(modelClient.capabilities.historyLimit)
+            }
             val initialHistory = mutableListOf<ApiChatMessage>()
 
             // 1. Системный промпт + активные скиллы + телеметрия устройства + инструкции агента + директива размышлений
@@ -1915,19 +1948,32 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 .filter { it.isNotBlank() }
                 .joinToString("\n\n")
 
-            if (effectiveSysPrompt.isNotBlank()) {
-                initialHistory.add(ApiChatMessage("system", effectiveSysPrompt))
-            }
+            if (restoredCompaction != null) {
+                // The checkpoint already contains the compacted prefix and its
+                // retained tail. Refresh only the system instructions, not the
+                // visible chat messages.
+                initialHistory.addAll(
+                    Compactor.restoreHistory(restoredCompaction, effectiveSysPrompt),
+                )
+            } else {
+                if (effectiveSysPrompt.isNotBlank()) {
+                    initialHistory.add(ApiChatMessage("system", effectiveSysPrompt))
+                }
 
-            // 2. История предыдущих реплик (очищаем <think> и <agent_steps*> для экономии контекста и совместимости с DeepSeek R1 / Qwen3)
-            for (msg in historyForPrompt) {
-                if (msg.role == MessageRole.USER) {
-                    initialHistory.add(ApiChatMessage("user", msg.text))
-                } else if (msg.role == MessageRole.ASSISTANT && msg.text.isNotBlank()) {
-                    val parsed = ThoughtParser.parse(msg.text, isStreaming = false)
-                    val cleanText = parsed.answerText.trim()
-                    if (cleanText.isNotBlank()) {
-                        initialHistory.add(ApiChatMessage("assistant", cleanText))
+                // 2. История предыдущих реплик (очищаем <think> и <agent_steps*> для экономии контекста и совместимости с DeepSeek R1 / Qwen3)
+                for (msg in historyForPrompt) {
+                    if (msg.role == MessageRole.USER) {
+                        initialHistory.add(ApiChatMessage("user", msg.text))
+                    } else if (msg.role == MessageRole.ASSISTANT && msg.text.isNotBlank()) {
+                        val parsed = ThoughtParser.parse(msg.text, isStreaming = false)
+                        val cleanText = if (openCodeLimits != null) {
+                            OpenCodeLimits.historyContent(parsed.answerText, parsed.agentSteps)
+                        } else {
+                            parsed.answerText.trim()
+                        }
+                        if (cleanText.isNotBlank()) {
+                            initialHistory.add(ApiChatMessage("assistant", cleanText))
+                        }
                     }
                 }
             }
@@ -1961,10 +2007,10 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             )
 
             val cap = modelClient.capabilities
-            val maxSteps = if (agentEnabled) {
-                AgentStepLimit.forContext(cap.contextWindowTokens, cap.reservedOutputTokens)
-            } else {
-                1
+            val maxSteps = when {
+                !agentEnabled -> 1
+                openCodeLimits != null -> openCodeLimits.steps ?: Int.MAX_VALUE
+                else -> AgentStepLimit.forContext(cap.contextWindowTokens, cap.reservedOutputTokens)
             }
             val session = AgentSession()
             session.initTodos(initialTodos)
@@ -1988,9 +2034,15 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 lengthContinuationPrompt = cap.recovery.lengthContinuationPrompt,
                 observationSuffix = cap.recovery.observationSuffix,
                 stepLimitPrompt = cap.recovery.stepLimitPrompt,
-                maxTokens = if (agentEnabled) cap.maxRunTokens else Int.MAX_VALUE,
+                maxTokens = if (agentEnabled && openCodeLimits == null) {
+                    cap.maxRunTokens
+                } else {
+                    // OpenCode limits each model request, not the whole run.
+                    Int.MAX_VALUE
+                },
                 maxConsecutiveIdenticalCalls = MAX_CONSECUTIVE_IDENTICAL_CALLS,
-                toolTimeoutMs = AGENT_TOOL_TIMEOUT_MS
+                toolTimeoutMs = AGENT_TOOL_TIMEOUT_MS,
+                openCodeLimits = openCodeLimits,
             )
             val sink = object : AgentEventSink {
                 override fun onLiveText(
@@ -2043,7 +2095,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         isCancelled = isCancelled,
                         toolTimeoutMs = config.toolTimeoutMs,
                         modelStep = modelStep,
-                        tokens = tokens
+                        tokens = tokens,
+                        outputMaxChars = if (config.openCodeLimits != null) Int.MAX_VALUE else null,
+                        openCodeLimits = config.openCodeLimits,
                     )
                 }
             }
@@ -2070,6 +2124,23 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                     isStreaming = false
                 )
                 dbHelper.saveMessage(currentChatId, completedMsg)
+
+                // Persist the model-only compacted history as well. Without this,
+                // the next turn would reload the full visible transcript and undo
+                // compaction. A restored checkpoint is advanced on every turn so
+                // its source ID stays aligned with the latest assistant message.
+                if (openCodeLimits != null && (result.compactionApplied || restoredCompaction != null)) {
+                    val checkpointHistory = session.history().toMutableList()
+                    val finalAnswer = ThoughtParser.parse(result.finalText, isStreaming = false).answerText
+                    if (finalAnswer.isNotBlank()) {
+                        checkpointHistory.add(ApiChatMessage("assistant", finalAnswer))
+                    }
+                    compactionCheckpointStore.save(
+                        chatId = currentChatId,
+                        sourceMessageId = assistantMsgId,
+                        history = checkpointHistory,
+                    )
+                }
                 val refreshedSessions = dbHelper.getAllSessions()
 
                 val fileNote = if (loadedLocalFiles.isNotEmpty()) " (файлы: ${loadedLocalFiles.joinToString()})" else ""
@@ -2150,7 +2221,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         call: AgentToolCall,
         chatId: String,
         defaultTimeoutMs: Long,
-        delegateHandler: (suspend (AgentToolCall) -> AgentToolResult)? = null
+        delegateHandler: (suspend (AgentToolCall) -> AgentToolResult)? = null,
+        outputMaxChars: Int? = null,
     ): AgentToolResult {
         // Defense in depth at the actual execution boundary. The engine already
         // gates PLAN, and this also covers a mode change during an active run.
@@ -2180,7 +2252,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         getApplication(),
                         call,
                         chatId = chatId,
-                        delegateHandler = delegateHandler
+                        delegateHandler = delegateHandler,
+                        outputMaxChars = outputMaxChars,
                     )
                 }
             } else {
@@ -2188,7 +2261,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                     getApplication(),
                     call,
                     chatId = chatId,
-                    delegateHandler = delegateHandler
+                    delegateHandler = delegateHandler,
+                    outputMaxChars = outputMaxChars,
                 )
             }
         } catch (e: CancellationException) {
@@ -2211,6 +2285,54 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    /** Expires only app-owned retained output files; chat and tool source files are untouched. */
+    private fun cleanupRetainedToolOutputs(directory: File) {
+        val cutoff = System.currentTimeMillis() - TOOL_OUTPUT_RETENTION_MS
+        directory.listFiles()?.forEach { file ->
+            if (file.isFile && file.name.startsWith("tool_") && file.name.endsWith(".txt") &&
+                file.lastModified() < cutoff
+            ) {
+                file.delete()
+            }
+        }
+    }
+
+    /** Retains oversized V2 output before replacing the inline value with its bounded excerpt. */
+    private fun prepareOpenCodeToolResult(
+        result: AgentToolResult,
+        limits: OpenCodeLimits,
+    ): AgentToolResult {
+        val truncated = OpenCodeLimits.truncateToolOutput(
+            text = result.output,
+            maxLines = limits.toolOutputMaxLines,
+            maxBytes = limits.toolOutputMaxBytes,
+        )
+        if (truncated == result.output) return result
+
+        val outputPath = try {
+            val directory = File(getApplication().filesDir, "tool-output")
+            cleanupRetainedToolOutputs(directory)
+            if (!directory.isDirectory && !directory.mkdirs()) null
+            else {
+                val file = File(directory, "tool_${UUID.randomUUID()}.txt")
+                file.writeText(result.output)
+                file.absolutePath
+            }
+        } catch (_: Exception) {
+            null
+        }
+        if (outputPath == null) return result.copy(output = truncated)
+        return result.copy(
+            output = OpenCodeLimits.truncateToolOutput(
+                text = result.output,
+                maxLines = limits.toolOutputMaxLines,
+                maxBytes = limits.toolOutputMaxBytes,
+                retentionPath = outputPath,
+            ),
+            outputPath = outputPath,
+        )
+    }
+
     private suspend fun executeAgentToolCalls(
         session: AgentSession,
         chatId: String,
@@ -2223,7 +2345,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         isCancelled: () -> Boolean,
         toolTimeoutMs: Long,
         modelStep: Int,
-        tokens: Int?
+        tokens: Int?,
+        outputMaxChars: Int? = null,
+        openCodeLimits: OpenCodeLimits? = null,
     ): AgentToolBatchResult {
         val observations = StringBuilder()
         val capturedImages = mutableListOf<String>()
@@ -2339,13 +2463,17 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 val t0 = System.currentTimeMillis()
-                val res = executeToolWithTimeout(
+                val rawResult = executeToolWithTimeout(
                     call = call,
                     chatId = chatId,
                     defaultTimeoutMs = toolTimeoutMs,
-                    delegateHandler = delegateHandler
+                    delegateHandler = delegateHandler,
+                    outputMaxChars = outputMaxChars,
                 )
                 val elapsedMs = System.currentTimeMillis() - t0
+                val res = openCodeLimits?.let {
+                    prepareOpenCodeToolResult(rawResult, it)
+                } ?: rawResult
                 session.addToolResult(res)
                 if (call.tool == "todo_write" && res.ok) {
                     // Следующий модельный шаг и TodoSheet получают один актуальный snapshot.
@@ -2367,7 +2495,14 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         status = if (res.ok) "ok" else "error",
                         summary = res.summary,
                         argsPreview = argsDisplay,
-                        output = res.output.take(4000),
+                        output = if (openCodeLimits != null) {
+                            OpenCodeLimits.utf8Prefix(
+                                res.output,
+                                openCodeLimits.toolOutputMaxBytes,
+                            )
+                        } else {
+                            res.output.take(4_000)
+                        },
                         durationMs = elapsedMs,
                         reasoning = reasoningText,
                         tokens = tokens,
@@ -2425,6 +2560,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
         if (chatId.isNotBlank()) {
             dbHelper.replaceChatMessages(chatId, remaining)
+            compactionCheckpointStore.clear(chatId)
             if (remaining.isEmpty()) {
                 dbHelper.updateSessionTitle(chatId, "Новый чат")
             }
@@ -2464,6 +2600,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val currentId = _uiState.value.currentChatId
         if (currentId.isNotBlank()) {
             dbHelper.deleteSession(currentId)
+            compactionCheckpointStore.clear(currentId)
             dbHelper.createSession(currentId, "Новый чат")
             val refreshed = dbHelper.getAllSessions()
             _uiState.update {

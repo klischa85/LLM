@@ -301,7 +301,10 @@ object OpenCodeClient {
     private var counter = 0L
     private const val DEFAULT_CONTEXT_WINDOW_TOKENS = 32_768
     private val modelContextWindows = ConcurrentHashMap<String, Int>()
+    private val modelInputWindows = ConcurrentHashMap<String, Int>()
+    private val modelOutputTokens = ConcurrentHashMap<String, Int>()
     private val loadedModelCatalogs = ConcurrentHashMap.newKeySet<String>()
+    private val resolvedModelMetadata = ConcurrentHashMap.newKeySet<String>()
     private val loadingModelCatalogs = ConcurrentHashMap.newKeySet<String>()
 
     @Synchronized
@@ -542,8 +545,38 @@ object OpenCodeClient {
     ): Int {
         if (provider == LLMProviderType.LOCAL_GGUF) return 4_096
         return reportedContextWindowTokens(provider, model, customBaseUrl)
+            ?: reportedInputWindowTokens(provider, model, customBaseUrl)
             ?: DEFAULT_CONTEXT_WINDOW_TOKENS
     }
+
+    /** Actual catalog context limit (`limit.context`), without an input fallback. */
+    fun contextLimitTokens(
+        provider: LLMProviderType,
+        model: String,
+        customBaseUrl: String = ""
+    ): Int? = reportedContextWindowTokens(provider, model, customBaseUrl)
+
+    /** Reported input limit, before applying OpenCode's input/context cap. */
+    fun inputWindowTokens(
+        provider: LLMProviderType,
+        model: String,
+        customBaseUrl: String = ""
+    ): Int? = reportedInputWindowTokens(provider, model, customBaseUrl)
+
+    /** Reported output limit, when the provider catalog exposes it. */
+    fun outputTokenLimit(
+        provider: LLMProviderType,
+        model: String,
+        customBaseUrl: String = ""
+    ): Int? = reportedOutputTokens(provider, model, customBaseUrl)
+
+    /** True when at least one real window limit was reported, not a fallback. */
+    fun hasReportedContextWindow(
+        provider: LLMProviderType,
+        model: String,
+        customBaseUrl: String = ""
+    ): Boolean = reportedContextWindowTokens(provider, model, customBaseUrl) != null ||
+        reportedInputWindowTokens(provider, model, customBaseUrl) != null
 
     /**
      * Loads the provider catalog once when an agent run needs model metadata.
@@ -555,22 +588,45 @@ object OpenCodeClient {
         model: String,
         customBaseUrl: String = ""
     ): Int? {
-        reportedContextWindowTokens(provider, model, customBaseUrl)?.let { return it }
-        if (provider == LLMProviderType.LOCAL_GGUF || provider == LLMProviderType.DEEPSEEK_WEB) return null
-        if (provider.requiresApiKey && apiKey.isBlank()) return null
-        if (resolveBaseUrl(provider, customBaseUrl).isBlank()) return null
+        val cachedWindow = reportedContextWindowTokens(provider, model, customBaseUrl)
+            ?: reportedInputWindowTokens(provider, model, customBaseUrl)
+        if (provider == LLMProviderType.LOCAL_GGUF || provider == LLMProviderType.DEEPSEEK_WEB) {
+            return cachedWindow
+        }
+        if (provider.requiresApiKey && apiKey.isBlank()) return cachedWindow
+        if (resolveBaseUrl(provider, customBaseUrl).isBlank()) return cachedWindow
 
         val catalogKey = catalogKey(provider, customBaseUrl)
-        if (loadedModelCatalogs.contains(catalogKey)) {
-            return reportedContextWindowTokens(provider, model, customBaseUrl)
+        val metadataKey = contextKey(provider, model, customBaseUrl)
+        // An output-only entry is not enough to declare the input/context
+        // metadata resolved. Keep retrying until a real context or input limit
+        // has been seen; otherwise a partial catalog would permanently disable
+        // the later context fetch.
+        if (resolvedModelMetadata.contains(metadataKey) && cachedWindow != null) return cachedWindow
+        // A loaded catalog is not enough when this particular model has no
+        // metadata: an earlier model-picker request may have returned a
+        // different/partial catalog. Refresh until a valid response has been
+        // seen for this model, rather than caching a partial negative result.
+        val cachedOutput = reportedOutputTokens(provider, model, customBaseUrl)
+        if (cachedWindow != null && cachedOutput != null) {
+            resolvedModelMetadata.add(metadataKey)
+            return cachedWindow
         }
-        if (!loadingModelCatalogs.add(catalogKey)) {
-            return reportedContextWindowTokens(provider, model, customBaseUrl)
-        }
+        if (!loadingModelCatalogs.add(catalogKey)) return cachedWindow
         return try {
+            // fetchModels marks the catalog only after a valid, non-empty response.
+            // Failed requests must remain retryable on the next agent run.
             fetchModels(provider, apiKey, customBaseUrl)
-            loadedModelCatalogs.add(catalogKey)
-            reportedContextWindowTokens(provider, model, customBaseUrl)
+            val context = reportedContextWindowTokens(provider, model, customBaseUrl)
+            val input = reportedInputWindowTokens(provider, model, customBaseUrl)
+            if (loadedModelCatalogs.contains(catalogKey) &&
+                (context != null || input != null)
+            ) {
+                // Output metadata is useful independently, but an output-only
+                // response must not mark the input window as resolved.
+                resolvedModelMetadata.add(metadataKey)
+            }
+            context ?: input
         } finally {
             loadingModelCatalogs.remove(catalogKey)
         }
@@ -581,6 +637,18 @@ object OpenCodeClient {
         model: String,
         customBaseUrl: String
     ): Int? = modelContextWindows[contextKey(provider, model, customBaseUrl)]
+
+    private fun reportedInputWindowTokens(
+        provider: LLMProviderType,
+        model: String,
+        customBaseUrl: String
+    ): Int? = modelInputWindows[contextKey(provider, model, customBaseUrl)]
+
+    private fun reportedOutputTokens(
+        provider: LLMProviderType,
+        model: String,
+        customBaseUrl: String
+    ): Int? = modelOutputTokens[contextKey(provider, model, customBaseUrl)]
 
     private fun catalogKey(provider: LLMProviderType, customBaseUrl: String): String =
         "${provider.name}|${resolveBaseUrl(provider, customBaseUrl)}"
@@ -597,8 +665,59 @@ object OpenCodeClient {
         customBaseUrl: String,
         item: JSONObject?
     ) {
-        val tokens = item?.let { extractContextWindowTokens(it) } ?: return
-        modelContextWindows[contextKey(provider, model, customBaseUrl)] = tokens
+        if (item == null) return
+        val key = contextKey(provider, model, customBaseUrl)
+        // The item is a fresh catalog representation. Do not retain a field
+        // that disappeared from the latest response.
+        modelContextWindows.remove(key)
+        modelInputWindows.remove(key)
+        modelOutputTokens.remove(key)
+        extractContextWindowTokens(item)?.let { modelContextWindows[key] = it }
+        extractInputWindowTokens(item)?.let { modelInputWindows[key] = it }
+        extractOutputTokens(item)?.let { modelOutputTokens[key] = it }
+    }
+
+    private fun extractInputWindowTokens(item: JSONObject): Int? {
+        val fields = listOf(
+            "input",
+            "input_tokens",
+            "inputWindowTokens",
+            "input_window_tokens",
+            "max_input_tokens",
+            "maxInputTokens"
+        )
+        for (field in fields) {
+            positiveTokenCount(item.opt(field))?.let { return it }
+        }
+        for (containerName in listOf("limit", "limits", "context", "context_window")) {
+            val container = item.optJSONObject(containerName) ?: continue
+            for (field in listOf("input", "input_tokens", "max_input_tokens")) {
+                positiveTokenCount(container.opt(field))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun extractOutputTokens(item: JSONObject): Int? {
+        val fields = listOf(
+            "output",
+            "output_tokens",
+            "outputTokens",
+            "max_output_tokens",
+            "maxOutputTokens",
+            "max_tokens",
+            "maxTokens"
+        )
+        for (field in fields) {
+            positiveTokenCount(item.opt(field))?.let { return it }
+        }
+        for (containerName in listOf("limit", "limits", "context", "context_window")) {
+            val container = item.optJSONObject(containerName) ?: continue
+            for (field in listOf("output", "output_tokens", "max_output_tokens", "max_tokens")) {
+                positiveTokenCount(container.opt(field))?.let { return it }
+            }
+        }
+        return null
     }
 
     private fun extractContextWindowTokens(item: JSONObject): Int? {
@@ -609,11 +728,10 @@ object OpenCodeClient {
             "contextWindowTokens",
             "max_context_tokens",
             "maxContextTokens",
-            "max_input_tokens",
-            "maxInputTokens",
             "context_window",
             "max_context_length",
-            "maxContextLength"
+            "maxContextLength",
+            "context"
         )
         for (field in fields) {
             positiveTokenCount(item.opt(field))?.let { return it }
@@ -626,8 +744,7 @@ object OpenCodeClient {
                 "context_length",
                 "context_window_tokens",
                 "context_window",
-                "max_context_tokens",
-                "max_input_tokens"
+                "max_context_tokens"
             )) {
                 positiveTokenCount(container.opt(field))?.let { return it }
             }
@@ -660,6 +777,19 @@ object OpenCodeClient {
 
         val base = resolveBaseUrl(provider, customBaseUrl)
         if (base.isBlank()) return getDefaultModels(provider)
+
+        // A refresh invalidates both the catalog-valid marker and per-model
+        // resolution markers. If the request fails, the next agent run retries
+        // instead of treating stale metadata as a successful refresh.
+        val catalog = catalogKey(provider, customBaseUrl)
+        val metadataPrefix = "$catalog|"
+        loadedModelCatalogs.remove(catalog)
+        resolvedModelMetadata.toList().filter { it.startsWith(metadataPrefix) }.forEach {
+            resolvedModelMetadata.remove(it)
+        }
+        listOf(modelContextWindows, modelInputWindows, modelOutputTokens).forEach { cache ->
+            cache.keys.filter { it.startsWith(metadataPrefix) }.forEach { cache.remove(it) }
+        }
 
         val endpoint = "$base/models"
         var conn: HttpURLConnection? = null
@@ -699,8 +829,11 @@ object OpenCodeClient {
                 val array = JSONArray(trimmed)
                 for (i in 0 until array.length()) {
                     val item = array.optJSONObject(i)
-                    val id = item?.optString("id")?.ifBlank { item.optString("name") }
-                        ?: array.optString(i)
+                    val id = if (item != null) {
+                        item.optString("id").ifBlank { item.optString("name") }
+                    } else {
+                        array.optString(i)
+                    }
                     if (id.isNotBlank()) {
                         val cleanId = cleanModelId(provider, id)
                         list.add(cleanId)
@@ -713,8 +846,11 @@ object OpenCodeClient {
                 if (array != null) {
                     for (i in 0 until array.length()) {
                         val item = array.optJSONObject(i)
-                        val id = item?.optString("id")?.ifBlank { item.optString("name") }
-                            ?: array.optString(i)
+                        val id = if (item != null) {
+                            item.optString("id").ifBlank { item.optString("name") }
+                        } else {
+                            array.optString(i)
+                        }
                         if (id.isNotBlank()) {
                             val cleanId = cleanModelId(provider, id)
                             list.add(cleanId)
@@ -725,6 +861,10 @@ object OpenCodeClient {
             }
 
             if (list.isEmpty()) return getDefaultModels(provider)
+
+            // Only a valid, non-empty catalog is cacheable. HTTP errors and
+            // fallback responses deliberately do not populate this set.
+            loadedModelCatalogs.add(catalogKey(provider, customBaseUrl))
 
             return when (provider) {
                 LLMProviderType.OPENROUTER -> {
@@ -798,10 +938,12 @@ object OpenCodeClient {
         temperature: Float = 0.7f,
         customBaseUrl: String = "",
         thinkingEnabled: Boolean = true,
-        tools: List<ToolDefinition> = emptyList(),
         onToken: (String) -> Unit,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        tools: List<ToolDefinition> = emptyList(),
+        maxTokens: Int? = null
     ): StreamCompletionResult {
+        require(maxTokens == null || maxTokens > 0) { "maxTokens must be positive" }
         val hasImages = messages.any { it.imageDataUrls.isNotEmpty() }
         val allowVision = hasImages && provider.supportsVision
 
@@ -813,8 +955,10 @@ object OpenCodeClient {
                 temperature = temperature,
                 includeImages = allowVision,
                 thinkingEnabled = thinkingEnabled,
+                tools = tools,
                 onToken = onToken,
-                isCancelled = isCancelled
+                isCancelled = isCancelled,
+                maxTokens = maxTokens,
             )
         }
 
@@ -830,13 +974,15 @@ object OpenCodeClient {
             includeThinkingControlParam = true,
             tools = tools,
             onToken = onToken,
-            isCancelled = isCancelled
+            isCancelled = isCancelled,
+            maxTokens = maxTokens,
         )
     }
 
     private class VisionNotSupportedException(message: String) : Exception(message)
     private class ThinkingParamNotSupportedException(message: String) : Exception(message)
     private class ToolsNotSupportedException(message: String) : Exception(message)
+    private class MaxTokensNotSupportedException(message: String) : Exception(message)
 
     private fun executeOpenAiWithFallbacks(
         provider: LLMProviderType,
@@ -850,72 +996,52 @@ object OpenCodeClient {
         includeThinkingControlParam: Boolean,
         tools: List<ToolDefinition> = emptyList(),
         onToken: (String) -> Unit,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        maxTokens: Int? = null
     ): StreamCompletionResult {
-        return try {
-            executeOpenAiStreamRequest(
-                provider = provider,
-                apiKey = apiKey,
-                model = model,
-                messages = messages,
-                temperature = temperature,
-                customBaseUrl = customBaseUrl,
-                includeImages = includeImages,
-                thinkingEnabled = thinkingEnabled,
-                includeThinkingControlParam = includeThinkingControlParam,
-                tools = tools,
-                onToken = onToken,
-                isCancelled = isCancelled
-            )
-        } catch (e: VisionNotSupportedException) {
-            Log.w(TAG, "Модель '$model' (${provider.displayName}) не поддерживает Vision (${e.message}). Откат на текст.")
-            executeOpenAiWithFallbacks(
-                provider = provider,
-                apiKey = apiKey,
-                model = model,
-                messages = messages,
-                temperature = temperature,
-                customBaseUrl = customBaseUrl,
-                includeImages = false,
-                thinkingEnabled = thinkingEnabled,
-                includeThinkingControlParam = includeThinkingControlParam,
-                tools = tools,
-                onToken = onToken,
-                isCancelled = isCancelled
-            )
-        } catch (e: ThinkingParamNotSupportedException) {
-            Log.w(TAG, "Провайдер ${provider.displayName} не принял параметр thinking (${e.message}). Повтор без него.")
-            executeOpenAiStreamRequest(
-                provider = provider,
-                apiKey = apiKey,
-                model = model,
-                messages = messages,
-                temperature = temperature,
-                customBaseUrl = customBaseUrl,
-                includeImages = includeImages,
-                thinkingEnabled = thinkingEnabled,
-                includeThinkingControlParam = false,
-                tools = tools,
-                onToken = onToken,
-                isCancelled = isCancelled
-            )
-        } catch (e: ToolsNotSupportedException) {
-            // Шлюз не отдаёт нативный tool calling — текстовый <tool_call> остаётся рабочим путём.
-            Log.w(TAG, "Провайдер ${provider.displayName} не принял tools (${e.message}). Повтор без tools.")
-            executeOpenAiStreamRequest(
-                provider = provider,
-                apiKey = apiKey,
-                model = model,
-                messages = messages,
-                temperature = temperature,
-                customBaseUrl = customBaseUrl,
-                includeImages = includeImages,
-                thinkingEnabled = thinkingEnabled,
-                includeThinkingControlParam = includeThinkingControlParam,
-                tools = emptyList(),
-                onToken = onToken,
-                isCancelled = isCancelled
-            )
+        var imagesEnabled = includeImages
+        var thinkingParamEnabled = includeThinkingControlParam
+        var toolsEnabled = tools
+
+        // Each fallback is applied at most once. A retry can itself reject a
+        // different optional field, so keep the loop instead of nesting catches.
+        while (true) {
+            try {
+                return executeOpenAiStreamRequest(
+                    provider = provider,
+                    apiKey = apiKey,
+                    model = model,
+                    messages = messages,
+                    temperature = temperature,
+                    customBaseUrl = customBaseUrl,
+                    includeImages = imagesEnabled,
+                    thinkingEnabled = thinkingEnabled,
+                    includeThinkingControlParam = thinkingParamEnabled,
+                    tools = toolsEnabled,
+                    onToken = onToken,
+                    isCancelled = isCancelled,
+                    maxTokens = maxTokens,
+                )
+            } catch (e: VisionNotSupportedException) {
+                if (!imagesEnabled) throw e
+                Log.w(TAG, "Модель '$model' (${provider.displayName}) не поддерживает Vision (${e.message}). Откат на текст.")
+                imagesEnabled = false
+            } catch (e: ThinkingParamNotSupportedException) {
+                if (!thinkingParamEnabled) throw e
+                Log.w(TAG, "Провайдер ${provider.displayName} не принял параметр thinking (${e.message}). Повтор без него.")
+                thinkingParamEnabled = false
+            } catch (e: ToolsNotSupportedException) {
+                if (toolsEnabled.isEmpty()) throw e
+                // Шлюз не отдаёт нативный tool calling — текстовый <tool_call> остаётся рабочим путём.
+                Log.w(TAG, "Провайдер ${provider.displayName} не принял tools (${e.message}). Повтор без tools.")
+                toolsEnabled = emptyList()
+            } catch (e: MaxTokensNotSupportedException) {
+                // Silently retrying without max_tokens would discard the caller's
+                // output budget. Other optional fields can fall back safely; this
+                // one must remain an explicit provider error.
+                Log.w(TAG, "Провайдер ${provider.displayName} не принял max_tokens; запрошенный лимит сохранён как ошибка.")
+                throw e
+            }
         }
     }
 
@@ -931,7 +1057,8 @@ object OpenCodeClient {
         includeThinkingControlParam: Boolean,
         tools: List<ToolDefinition> = emptyList(),
         onToken: (String) -> Unit,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        maxTokens: Int? = null
     ): StreamCompletionResult {
         val base = resolveBaseUrl(provider, customBaseUrl)
         if (base.isBlank()) {
@@ -969,6 +1096,9 @@ object OpenCodeClient {
             val rootJson = JSONObject().apply {
                 put("model", model)
                 put("stream", true)
+                if (maxTokens != null) {
+                    put("max_tokens", maxTokens)
+                }
                 if (!skipTemperature) {
                     put("temperature", temperature.toDouble())
                 }
@@ -1028,6 +1158,18 @@ object OpenCodeClient {
             if (responseCode !in 200..299) {
                 val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $responseCode"
                 val cleanErr = extractCleanApiError(err)
+
+                if (maxTokens != null && responseCode in listOf(400, 422)) {
+                    val low = cleanErr.lowercase(Locale.US)
+                    val namesOutputLimit = low.contains("max_tokens") ||
+                        low.contains("max tokens") || low.contains("max_completion_tokens")
+                    val rejectsParameter = low.contains("unknown") ||
+                        low.contains("unrecognized") || low.contains("not supported") ||
+                        low.contains("unsupported") || low.contains("invalid parameter")
+                    if (namesOutputLimit && rejectsParameter) {
+                        throw MaxTokensNotSupportedException(cleanErr)
+                    }
+                }
 
                 if (attachedThinkingParam && responseCode in listOf(400, 422)) {
                     val low = cleanErr.lowercase(Locale.US)
@@ -1126,11 +1268,9 @@ object OpenCodeClient {
                                     val tcIdx = tcObj.optInt("index", ti)
                                     val fn = tcObj.optJSONObject("function")
                                     val fnName = fn?.optString("name", "").orEmpty()
+                                    val arguments = fn?.opt("arguments")
                                     val fnArgs = when {
-                                        fn?.has("arguments") == true &&
-                                            !fn.isNull("arguments") &&
-                                            fn.opt("arguments") is JSONObject ->
-                                            fn.optJSONObject("arguments")?.toString().orEmpty()
+                                        arguments is JSONObject -> arguments.toString()
                                         else -> fn?.optString("arguments", "").orEmpty()
                                     }
                                     if (fnName.isNotEmpty()) {
@@ -1236,52 +1376,52 @@ object OpenCodeClient {
         temperature: Float,
         includeImages: Boolean,
         thinkingEnabled: Boolean,
+        tools: List<ToolDefinition> = emptyList(),
         onToken: (String) -> Unit,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        maxTokens: Int? = null
     ): StreamCompletionResult {
         val lower = model.lowercase(Locale.US)
         val supportsExtendedThinking = thinkingEnabled && (
             lower.contains("3-7") || lower.contains("claude-sonnet-4") ||
                 lower.contains("claude-opus-4") || lower.contains("claude-4")
             )
-        return try {
-            executeAnthropicStreamRequest(
-                apiKey = apiKey,
-                model = model,
-                messages = messages,
-                temperature = temperature,
-                includeImages = includeImages,
-                enableExtendedThinking = supportsExtendedThinking,
-                thinkingVisible = thinkingEnabled,
-                onToken = onToken,
-                isCancelled = isCancelled
-            )
-        } catch (e: ThinkingParamNotSupportedException) {
-            Log.w(TAG, "Anthropic Extended Thinking отклонён (${e.message}), повтор без thinking.")
-            executeAnthropicStreamRequest(
-                apiKey = apiKey,
-                model = model,
-                messages = messages,
-                temperature = temperature,
-                includeImages = includeImages,
-                enableExtendedThinking = false,
-                thinkingVisible = thinkingEnabled,
-                onToken = onToken,
-                isCancelled = isCancelled
-            )
-        } catch (e: VisionNotSupportedException) {
-            Log.w(TAG, "Anthropic Vision отклонён (${e.message}), повтор в текстовом режиме.")
-            executeAnthropicStreamRequest(
-                apiKey = apiKey,
-                model = model,
-                messages = messages,
-                temperature = temperature,
-                includeImages = false,
-                enableExtendedThinking = false,
-                thinkingVisible = thinkingEnabled,
-                onToken = onToken,
-                isCancelled = isCancelled
-            )
+        var imagesEnabled = includeImages
+        var extendedThinkingEnabled = supportsExtendedThinking
+        var toolsEnabled = tools
+
+        // Apply each optional-field fallback at most once. In particular, a
+        // vision retry can also reject thinking or tools, so nested catches
+        // would miss failures and repeated recursion could grow without bound.
+        while (true) {
+            try {
+                return executeAnthropicStreamRequest(
+                    apiKey = apiKey,
+                    model = model,
+                    messages = messages,
+                    temperature = temperature,
+                    includeImages = imagesEnabled,
+                    enableExtendedThinking = extendedThinkingEnabled,
+                    thinkingVisible = thinkingEnabled,
+                    tools = toolsEnabled,
+                    onToken = onToken,
+                    isCancelled = isCancelled,
+                    maxTokens = maxTokens,
+                )
+            } catch (e: ThinkingParamNotSupportedException) {
+                if (!extendedThinkingEnabled) throw e
+                Log.w(TAG, "Anthropic Extended Thinking отклонён (${e.message}), повтор без thinking.")
+                extendedThinkingEnabled = false
+            } catch (e: VisionNotSupportedException) {
+                if (!imagesEnabled) throw e
+                Log.w(TAG, "Anthropic Vision отклонён (${e.message}), повтор в текстовом режиме.")
+                imagesEnabled = false
+                extendedThinkingEnabled = false
+            } catch (e: ToolsNotSupportedException) {
+                if (toolsEnabled.isEmpty()) throw e
+                Log.w(TAG, "Anthropic tools отклонены (${e.message}), повтор с текстовым протоколом.")
+                toolsEnabled = emptyList()
+            }
         }
     }
 
@@ -1293,8 +1433,10 @@ object OpenCodeClient {
         includeImages: Boolean,
         enableExtendedThinking: Boolean,
         thinkingVisible: Boolean,
+        tools: List<ToolDefinition> = emptyList(),
         onToken: (String) -> Unit,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        maxTokens: Int? = null
     ): StreamCompletionResult {
         val endpoint = "${LLMProviderType.ANTHROPIC.baseUrl}/messages"
         var conn: HttpURLConnection? = null
@@ -1325,11 +1467,16 @@ object OpenCodeClient {
             val rootJson = JSONObject().apply {
                 put("model", model)
                 put("stream", true)
-                put("max_tokens", if (enableExtendedThinking) 8192 else 4096)
+                put("max_tokens", maxTokens ?: if (enableExtendedThinking) 8192 else 4096)
                 if (enableExtendedThinking) {
+                    val thinkingBudget = if (maxTokens != null) {
+                        minOf(3072, (maxTokens - 1).coerceAtLeast(1))
+                    } else {
+                        3072
+                    }
                     put("thinking", JSONObject().apply {
                         put("type", "enabled")
-                        put("budget_tokens", 3072)
+                        put("budget_tokens", thinkingBudget)
                     })
                     put("temperature", 1.0) // Требование Anthropic API при включённом thinking
                 } else {
@@ -1339,40 +1486,18 @@ object OpenCodeClient {
                     put("system", systemParts.joinToString("\n\n"))
                 }
 
-                val msgsArr = JSONArray()
-                for (m in nonSystem) {
-                    val role = if (m.role == "assistant") "assistant" else "user"
-                    msgsArr.put(JSONObject().apply {
-                        put("role", role)
-                        if (includeImages && m.imageDataUrls.isNotEmpty() && role == "user") {
-                            val parts = JSONArray()
-                            for (imgUrl in m.imageDataUrls) {
-                                val commaIdx = imgUrl.indexOf(',')
-                                if (imgUrl.startsWith("data:") && commaIdx != -1) {
-                                    val header = imgUrl.substring(5, commaIdx)
-                                    val mediaType = header.substringBefore(";").ifBlank { "image/jpeg" }
-                                    val b64 = imgUrl.substring(commaIdx + 1)
-                                    parts.put(JSONObject().apply {
-                                        put("type", "image")
-                                        put("source", JSONObject().apply {
-                                            put("type", "base64")
-                                            put("media_type", mediaType)
-                                            put("data", b64)
-                                        })
-                                    })
-                                }
-                            }
-                            parts.put(JSONObject().apply {
-                                put("type", "text")
-                                put("text", m.content)
-                            })
-                            put("content", parts)
-                        } else {
-                            put("content", m.content)
-                        }
-                    })
+                if (tools.isNotEmpty()) {
+                    put("tools", AnthropicToolProtocol.toTools(tools))
+                    put("tool_choice", JSONObject().apply { put("type", "auto") })
                 }
-                put("messages", msgsArr)
+                put(
+                    "messages",
+                    AnthropicToolProtocol.toMessages(
+                        messages = nonSystem,
+                        includeImages = includeImages,
+                        convertToolHistory = tools.isNotEmpty(),
+                    ),
+                )
             }
 
             conn.outputStream.use { os ->
@@ -1384,6 +1509,9 @@ object OpenCodeClient {
                 val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $responseCode"
                 val cleanErr = extractCleanApiError(err)
                 val low = cleanErr.lowercase(Locale.US)
+                if (tools.isNotEmpty() && responseCode in listOf(400, 422) && low.contains("tool")) {
+                    throw ToolsNotSupportedException(cleanErr)
+                }
                 if (enableExtendedThinking && responseCode == 400 && (low.contains("thinking") || low.contains("budget"))) {
                     throw ThinkingParamNotSupportedException(cleanErr)
                 }
@@ -1397,6 +1525,9 @@ object OpenCodeClient {
             var receivedContentChars = 0
             var receivedReasoningChars = 0
             var isThinking = false
+            val nativeToolNames = linkedMapOf<Int, StringBuilder>()
+            val nativeToolArgs = linkedMapOf<Int, StringBuilder>()
+            val nativeToolArgsFromDelta = mutableSetOf<Int>()
 
             BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                 var line: String?
@@ -1417,8 +1548,40 @@ object OpenCodeClient {
                             val errMsg = ev.optJSONObject("error")?.optString("message") ?: "Ошибка потока Anthropic"
                             throw Exception("Ошибка Anthropic Claude: $errMsg")
                         }
+                        "content_block_start" -> {
+                            val block = ev.optJSONObject("content_block") ?: continue
+                            if (block.optString("type") != "tool_use") continue
+                            val index = block.optInt("index", ev.optInt("index", -1))
+                            if (index < 0) continue
+                            nativeToolNames[index] = StringBuilder(block.optString("name"))
+                            when (val input = block.opt("input")) {
+                                is JSONObject -> {
+                                    if (input.length() > 0) {
+                                        nativeToolArgs[index] = StringBuilder(input.toString())
+                                    }
+                                }
+                                is String -> {
+                                    if (input.isNotBlank()) {
+                                        nativeToolArgs[index] = StringBuilder(input)
+                                    }
+                                }
+                            }
+                        }
                         "content_block_delta" -> {
                             val delta = ev.optJSONObject("delta") ?: continue
+                            if (delta.optString("type") == "input_json_delta") {
+                                val index = delta.optInt("index", ev.optInt("index", -1))
+                                val partialJson = delta.optString("partial_json", "")
+                                if (index >= 0 && partialJson.isNotEmpty()) {
+                                    // A start block may contain an empty input object;
+                                    // deltas contain the actual partial JSON document.
+                                    if (nativeToolArgsFromDelta.add(index)) {
+                                        nativeToolArgs.remove(index)
+                                    }
+                                    nativeToolArgs.getOrPut(index) { StringBuilder() }.append(partialJson)
+                                }
+                                continue
+                            }
                             when (delta.optString("type")) {
                                 "thinking_delta" -> {
                                     val t = delta.optString("thinking", "")
@@ -1458,9 +1621,40 @@ object OpenCodeClient {
                 }
             }
 
+            val assembledNativeCalls = mutableListOf<AgentToolCall>()
+            for (index in nativeToolNames.keys.sorted()) {
+                val rawName = nativeToolNames[index]?.toString()?.trim().orEmpty()
+                if (rawName.isBlank()) continue
+                val normalizedName = rawName.lowercase(Locale.US)
+                val toolName = when (normalizedName) {
+                    "bash", "shell", "termux", "terminal", "exec" -> "run_termux"
+                    else -> rawName
+                }
+                val argsStr = nativeToolArgs[index]?.toString()?.trim().orEmpty()
+                val argsObj = try {
+                    if (argsStr.isNotEmpty()) JSONObject(argsStr) else JSONObject()
+                } catch (_: Exception) {
+                    Log.w(TAG, "Anthropic tool '$rawName' returned invalid JSON arguments")
+                    null
+                }
+                // Never execute a destructive tool with empty arguments after a
+                // malformed stream. Let the normal recovery path handle it.
+                if (argsObj == null) continue
+                assembledNativeCalls.add(
+                    AgentToolCall(
+                        tool = toolName,
+                        args = argsObj,
+                        rawJson = argsStr.ifBlank { "{}" }
+                    )
+                )
+            }
+            if (assembledNativeCalls.isNotEmpty() && finishReason == null) {
+                finishReason = "tool_use"
+            }
+
             return StreamCompletionResult(
                 finishReason = finishReason,
-                nativeToolCalls = emptyList(),
+                nativeToolCalls = assembledNativeCalls,
                 receivedContentChars = receivedContentChars,
                 receivedReasoningChars = receivedReasoningChars
             )

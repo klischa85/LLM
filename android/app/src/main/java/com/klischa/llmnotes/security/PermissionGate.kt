@@ -22,7 +22,12 @@ class PermissionGate {
         val sessionKey = SessionKey(chatId, tool, fingerprint(argsJson))
         if (sessionKey in sessionGrants) return true
         if (folderPath.isBlank()) return false
-        return FolderKey(chatId, tool, canonicalFolder(folderPath)) in folderGrants
+        val candidate = canonicalFolder(folderPath)
+        return folderGrants.any { grant ->
+            grant.chatId == chatId && grant.tool == tool &&
+                (candidate == grant.folder ||
+                    candidate.startsWith(grant.folder.trimEnd(File.separatorChar) + File.separator))
+        }
     }
 
     @Synchronized
