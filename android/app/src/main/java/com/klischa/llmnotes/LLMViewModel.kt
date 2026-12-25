@@ -23,6 +23,7 @@ import com.klischa.llmnotes.llm.ModelClient
 import com.klischa.llmnotes.llm.ModelClientFactory
 import com.klischa.llmnotes.llm.ModelReadiness
 import com.klischa.llmnotes.browser.BrowserSearchEngine
+import com.klischa.llmnotes.security.PermissionGate
 import com.klischa.llmnotes.security.SecureKeyStore
 import com.klischa.llmnotes.ui.buildDeepSeekSystemPrefix
 import com.klischa.llmnotes.web.DeepSeekWebBridge
@@ -182,6 +183,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
     private val dbHelper = com.klischa.llmnotes.data.ChatDatabaseHelper(application)
+    private val permissionGate = PermissionGate()
     private var openPfd: ParcelFileDescriptor? = null
 
     @Volatile
@@ -191,7 +193,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     private var isLocalCancelled: Boolean = false
 
     @Volatile
-    private var pendingApprovalDeferred: CompletableDeferred<Boolean>? = null
+    private var pendingApprovalDeferred: CompletableDeferred<ToolApprovalDecision>? = null
 
     private val generationEpoch = AtomicLong(0L)
     private var generationJob: Job? = null
@@ -867,17 +869,26 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun approveToolCall() {
-        val d = pendingApprovalDeferred
-        pendingApprovalDeferred = null
-        _uiState.update { it.copy(pendingToolApproval = null) }
-        d?.complete(true)
+        completeToolApproval(ToolApprovalDecision.APPROVE_ONCE)
+    }
+
+    fun approveToolCallForSession() {
+        completeToolApproval(ToolApprovalDecision.APPROVE_SESSION)
+    }
+
+    fun approveToolCallForFolder() {
+        completeToolApproval(ToolApprovalDecision.APPROVE_FOLDER)
     }
 
     fun denyToolCall() {
-        val d = pendingApprovalDeferred
+        completeToolApproval(ToolApprovalDecision.DENY)
+    }
+
+    private fun completeToolApproval(decision: ToolApprovalDecision) {
+        val deferred = pendingApprovalDeferred ?: return
         pendingApprovalDeferred = null
         _uiState.update { it.copy(pendingToolApproval = null) }
-        d?.complete(false)
+        deferred.complete(decision)
     }
 
     fun testTermuxConnection() {
@@ -1085,6 +1096,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             stopGeneration()
         }
         dbHelper.deleteSession(chatId)
+        permissionGate.clearChat(chatId)
         val sessions = dbHelper.getAllSessions()
         if (sessions.isEmpty()) {
             createNewChat()
@@ -1109,8 +1121,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         generationJob = null
         isRemoteCancelled = true
         isLocalCancelled = true
-        pendingApprovalDeferred?.complete(false)
+        pendingApprovalDeferred?.complete(ToolApprovalDecision.DENY)
         pendingApprovalDeferred = null
+        permissionGate.clear()
         TermuxBridge.cancelAllPending()
         LlamaBridge.nativeStop()
         openPfd?.close()
@@ -2047,47 +2060,80 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
             if (AgentTools.needsConfirmation(call, confirmMode)) {
                 val approval = AgentTools.buildApprovalPrompt(call)
-                val deferred = CompletableDeferred<Boolean>()
-                pendingApprovalDeferred = deferred
-                _uiState.update {
-                    it.copy(
-                        pendingToolApproval = approval,
-                        activeToolStatus = "⏳ Ожидание подтверждения: ${approval.title}",
-                        statusMessage = "Подтвердите действие агента в чате"
+                // rawJson содержит разный envelope у native/text parsers; args + tool дают
+                // один identity для одинакового вызова в обоих протоколах.
+                val argsJson = call.args.toString()
+                val hasGrant = (approval.canGrantSession || approval.canGrantFolder) &&
+                    permissionGate.isAllowed(
+                        chatId = chatId,
+                        tool = call.tool,
+                        argsJson = argsJson,
+                        folderPath = approval.folderPath
                     )
-                }
 
-                val approved = deferred.await()
-                pendingApprovalDeferred = null
-                _uiState.update { it.copy(pendingToolApproval = null) }
+                if (!hasGrant) {
+                    val deferred = CompletableDeferred<ToolApprovalDecision>()
+                    pendingApprovalDeferred = deferred
+                    _uiState.update {
+                        it.copy(
+                            pendingToolApproval = approval,
+                            activeToolStatus = "⏳ Ожидание подтверждения: ${approval.title}",
+                            statusMessage = "Подтвердите действие агента в чате"
+                        )
+                    }
 
-                if (!approved || isCancelled()) {
-                    val shortTarget = approval.targetDisplay.lineSequence().firstOrNull()?.take(56) ?: ""
-                    session.addStep(
-                        AgentStepLog(
-                            index = session.steps().size + 1,
-                            tool = call.tool,
-                            status = "denied",
-                            summary = "Отклонено: ${approval.title} ($shortTarget)",
-                            argsPreview = argsDisplay,
-                            output = "Операция отклонена пользователем.",
-                            durationMs = 0L,
-                            reasoning = reasoningText
+                    val decision = deferred.await()
+                    pendingApprovalDeferred = null
+                    _uiState.update { it.copy(pendingToolApproval = null) }
+
+                    val approved = when (decision) {
+                        ToolApprovalDecision.APPROVE_ONCE -> true
+                        ToolApprovalDecision.APPROVE_SESSION -> {
+                            val allowed = approval.canGrantSession && !isCancelled()
+                            if (allowed) {
+                                permissionGate.grantSession(chatId, call.tool, argsJson)
+                            }
+                            allowed
+                        }
+                        ToolApprovalDecision.APPROVE_FOLDER -> {
+                            val allowed = approval.canGrantFolder &&
+                                approval.folderPath.isNotBlank() && !isCancelled()
+                            if (allowed) {
+                                permissionGate.grantFolder(chatId, call.tool, approval.folderPath)
+                            }
+                            allowed
+                        }
+                        ToolApprovalDecision.DENY -> false
+                    }
+
+                    if (!approved || isCancelled()) {
+                        val shortTarget = approval.targetDisplay.lineSequence().firstOrNull()?.take(56) ?: ""
+                        session.addStep(
+                            AgentStepLog(
+                                index = session.steps().size + 1,
+                                tool = call.tool,
+                                status = "denied",
+                                summary = "Отклонено: ${approval.title} ($shortTarget)",
+                                argsPreview = argsDisplay,
+                                output = "Операция отклонена пользователем.",
+                                durationMs = 0L,
+                                reasoning = reasoningText
+                            )
                         )
-                    )
-                    session.addToolResult(
-                        AgentToolResult(
-                            tool = call.tool,
-                            ok = false,
-                            summary = "Отклонено: ${approval.title}",
-                            output = "Операция отклонена пользователем."
+                        session.addToolResult(
+                            AgentToolResult(
+                                tool = call.tool,
+                                ok = false,
+                                summary = "Отклонено: ${approval.title}",
+                                output = "Операция отклонена пользователем."
+                            )
                         )
-                    )
-                    updateAssistantStepsPreview(assistantMsgId, session)
-                    observations.append("<tool_result tool=\"${call.tool}\" status=\"denied\">\n")
-                    observations.append("[Отклонено пользователем] Пользователь запретил выполнять операцию '${approval.title}' для '$shortTarget'.")
-                    observations.append("\n</tool_result>\n")
-                    continue
+                        updateAssistantStepsPreview(assistantMsgId, session)
+                        observations.append("<tool_result tool=\"${call.tool}\" status=\"denied\">\n")
+                        observations.append("[Отклонено пользователем] Пользователь запретил выполнять операцию '${approval.title}' для '$shortTarget'.")
+                        observations.append("\n</tool_result>\n")
+                        continue
+                    }
                 }
             }
 
@@ -2161,7 +2207,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         isRemoteCancelled = true
         isLocalCancelled = true
         LlamaBridge.nativeStop()
-        pendingApprovalDeferred?.complete(false)
+        pendingApprovalDeferred?.complete(ToolApprovalDecision.DENY)
         pendingApprovalDeferred = null
         TermuxBridge.cancelAllPending()
 
@@ -2269,7 +2315,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             isRemoteCancelled = true
         }
-        pendingApprovalDeferred?.complete(false)
+        pendingApprovalDeferred?.complete(ToolApprovalDecision.DENY)
         pendingApprovalDeferred = null
         TermuxBridge.cancelAllPending()
 

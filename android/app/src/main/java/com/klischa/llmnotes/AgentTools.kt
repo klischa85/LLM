@@ -11,6 +11,7 @@ import com.klischa.llmnotes.data.ChatDatabaseHelper
 import com.klischa.llmnotes.data.TodoItem
 import com.klischa.llmnotes.data.TodoStatus
 import com.klischa.llmnotes.browser.AgentBrowserEngine
+import com.klischa.llmnotes.security.PermissionGate
 import com.klischa.llmnotes.browser.BrowserSearchEngine
 import org.json.JSONObject
 import java.io.File
@@ -30,7 +31,7 @@ enum class AgentConfirmationMode(val title: String, val subtitle: String) {
     ),
     AUTO(
         "Автоматически",
-        "Операции файлов, браузера и Termux — без пауз; MCP-вызовы без readOnlyHint всё равно требуют отдельного подтверждения"
+        "Операции файлов и браузера — без пауз; MCP без readOnlyHint и опасные команды Termux всё равно требуют подтверждения"
     )
 }
 
@@ -54,14 +55,37 @@ data class AgentToolResult(
     val imageDataUrl: String? = null
 )
 
+enum class ToolApprovalDecision {
+    APPROVE_ONCE,
+    APPROVE_SESSION,
+    APPROVE_FOLDER,
+    DENY
+}
+
 data class PendingToolApproval(
     val call: AgentToolCall,
     val title: String,
     val riskLabel: String,
     val targetDisplay: String,
     val detailPreview: String,
-    val isHighRisk: Boolean
-)
+    val isHighRisk: Boolean,
+    val risk: ToolRisk = ToolRisk.UNKNOWN,
+    val canGrantSession: Boolean = false,
+    val canGrantFolder: Boolean = false,
+    val folderPath: String = "",
+    val alwaysConfirm: Boolean = false
+) {
+    val riskClassLabel: String
+        get() = when (risk) {
+            ToolRisk.READ_ONLY -> "Чтение"
+            ToolRisk.WRITE -> "Изменение"
+            ToolRisk.DESTRUCTIVE -> "Необратимое действие"
+            ToolRisk.COMMAND -> "Команда"
+            ToolRisk.BROWSER -> "Действие в браузере"
+            ToolRisk.MCP -> "MCP"
+            ToolRisk.UNKNOWN -> "Неизвестный риск"
+        }
+}
 
 /**
  * Агентный движок работы с файлами на устройстве (/storage/emulated/0) и командами Termux.
@@ -616,10 +640,17 @@ ${todoRule}- После получения <tool_result> проанализир�
         return null
     }
 
+    /** Blacklist Termux имеет приоритет над AUTO и любыми ранее выданными grant. */
+    fun isAlwaysConfirm(call: AgentToolCall): Boolean {
+        return call.tool == "run_termux" &&
+            PermissionGate.isDangerousTermuxCommand(call.args.optString("command"))
+    }
+
     /**
      * Определяет, требуется ли подтверждение пользователя перед выполнением данного инструмента.
      */
     fun needsConfirmation(call: AgentToolCall, mode: AgentConfirmationMode): Boolean {
+        if (isAlwaysConfirm(call)) return true
         // MCP has its explicit policy: declared read-only tools run directly; every other tool asks first,
         // including when the general-purpose agent policy is AUTO.
         if (call.tool == "mcp_call") {
@@ -635,28 +666,35 @@ ${todoRule}- После получения <tool_result> проанализир�
         if (call.tool == "todo_write") return mode == AgentConfirmationMode.CONFIRM_ALL
 
         // Класс риска берётся из реестра инструментов (единственный источник правды).
-        if (ToolRegistry.riskOf(call.tool) == ToolRisk.READ_ONLY) return false
+        val risk = ToolRegistry.riskOf(call.tool)
+        if (risk == ToolRisk.READ_ONLY) return false
 
         if (mode == AgentConfirmationMode.CONFIRM_ALL) return true
 
-        // Режим CONFIRM_DESTRUCTIVE (по умолчанию):
-        return when (call.tool) {
-            "delete_file", "edit_file", "move_file", "run_termux" -> true
-            "browser_eval_js", "browser_type" -> true
-            "browser_click" -> {
-                val elemId = if (call.args.has("element_id")) call.args.optInt("element_id", -1).takeIf { it > 0 } else null
-                val sel = call.args.optString("selector", "").ifBlank { null }
-                val txt = call.args.optString("text", "").ifBlank { null }
-                AgentBrowserEngine.analyzeClickSensitivity(elemId, sel, txt).first
+        // Режим CONFIRM_DESTRUCTIVE (по умолчанию): опасные классы всегда спрашивают,
+        // а внутри обратимых write/browser сохранены прежние исключения.
+        return when (risk) {
+            ToolRisk.READ_ONLY -> false
+            ToolRisk.DESTRUCTIVE, ToolRisk.COMMAND, ToolRisk.MCP, ToolRisk.UNKNOWN -> true
+            ToolRisk.WRITE -> when (call.tool) {
+                "write_file" -> {
+                    // Создание нового файла — сразу; перезапись существующего — с подтверждением!
+                    val pathStr = call.args.optString("path", "")
+                    val resolved = resolveSafeSdcardPath(pathStr)
+                    resolved != null && resolved.exists()
+                }
+                "mkdir" -> false
+                else -> true
             }
-            "write_file" -> {
-                // Создание нового файла — сразу; перезапись существующего — с подтверждением!
-                val pathStr = call.args.optString("path", "")
-                val resolved = resolveSafeSdcardPath(pathStr)
-                resolved != null && resolved.exists()
+            ToolRisk.BROWSER -> when (call.tool) {
+                "browser_click" -> {
+                    val elemId = if (call.args.has("element_id")) call.args.optInt("element_id", -1).takeIf { it > 0 } else null
+                    val sel = call.args.optString("selector", "").ifBlank { null }
+                    val txt = call.args.optString("text", "").ifBlank { null }
+                    AgentBrowserEngine.analyzeClickSensitivity(elemId, sel, txt).first
+                }
+                else -> true
             }
-            "mkdir" -> false
-            else -> true
         }
     }
 
@@ -664,7 +702,7 @@ ${todoRule}- После получения <tool_result> проанализир�
      * Строит данные для интерактивной карточки подтверждения в чате (с полным предпросмотром для разворачивания).
      */
     fun buildApprovalPrompt(call: AgentToolCall): PendingToolApproval {
-        return when (call.tool) {
+        val approval = when (call.tool) {
             "delete_file" -> {
                 val p = call.args.optString("path", "")
                 val rec = call.args.optBoolean("recursive", false)
@@ -722,13 +760,18 @@ ${todoRule}- После получения <tool_result> проанализир�
             "move_file" -> {
                 val src = call.args.optString("source", "")
                 val dst = call.args.optString("destination", "")
+                val destinationExists = resolveSafeSdcardPath(dst)?.exists() == true
                 PendingToolApproval(
                     call = call,
                     title = "Перемещение / переименование",
-                    riskLabel = "📦 Перенос файла",
+                    riskLabel = if (destinationExists) {
+                        "⚠️ Перенос с перезаписью существующего файла"
+                    } else {
+                        "📦 Перенос файла"
+                    },
                     targetDisplay = "$src  →  $dst",
                     detailPreview = "Исходный файл будет перемещён по новому пути",
-                    isHighRisk = false
+                    isHighRisk = destinationExists
                 )
             }
             "mkdir" -> {
@@ -761,7 +804,11 @@ ${todoRule}- После получения <tool_result> проанализир�
                 PendingToolApproval(
                     call = call,
                     title = "Команда Termux",
-                    riskLabel = "💻 Выполнение shell-команды (каталог: $workdir)",
+                    riskLabel = if (isAlwaysConfirm(call)) {
+                        "⛔ Чёрный список Termux: подтверждение каждый раз"
+                    } else {
+                        "💻 Выполнение shell-команды (каталог: $workdir)"
+                    },
                     targetDisplay = cmd,
                     detailPreview = "Команда выполнится в фоновом окружении Termux (RUN_COMMAND)",
                     isHighRisk = true
@@ -820,6 +867,30 @@ ${todoRule}- После получения <tool_result> проанализир�
                 isHighRisk = true
             )
         }
+        val risk = ToolRegistry.riskOf(call.tool)
+        val alwaysConfirm = isAlwaysConfirm(call)
+        val folder = approvalFolder(call)
+        val hasGrantableTarget = when (call.tool) {
+            "write_file", "edit_file", "mkdir" ->
+                grantableFile(call.args.optString("path", "")) != null
+            "move_file" ->
+                grantableFile(call.args.optString("source", "")) != null &&
+                    grantableFile(call.args.optString("destination", "")) != null
+            else -> true
+        }
+        val grantEligibleTool = when (risk) {
+            ToolRisk.WRITE -> call.tool in setOf("write_file", "edit_file", "move_file", "mkdir")
+            ToolRisk.BROWSER -> call.tool in setOf("browser_click", "browser_type")
+            else -> false
+        }
+        val canGrant = !alwaysConfirm && !approval.isHighRisk && hasGrantableTarget && grantEligibleTool
+        return approval.copy(
+            risk = risk,
+            canGrantSession = canGrant,
+            canGrantFolder = canGrant && folder != null,
+            folderPath = folder.orEmpty(),
+            alwaysConfirm = alwaysConfirm
+        )
     }
 
     /**
@@ -1027,6 +1098,39 @@ ${todoRule}- После получения <tool_result> проанализир�
         val script = args.optString("script", "").ifBlank { args.optString("code", "") }
         val res = AgentBrowserEngine.evalJs(context, script)
         return AgentToolResult("browser_eval_js", res.ok, res.summary, res.output)
+    }
+
+    /** Только реальный, не защищённый путь может участвовать в grant. */
+    private fun grantableFile(rawPath: String): File? {
+        val file = resolveSafeSdcardPath(rawPath) ?: return null
+        return if (isProtectedForWrite(file) == null) file else null
+    }
+
+    /** Каноническая родительская папка для folder grant; корень хранилища не выдаём. */
+    private fun approvalFolder(call: AgentToolCall): String? {
+        fun parent(path: String): String? {
+            val file = grantableFile(path) ?: return null
+            val parent = file.parentFile ?: return null
+            val canonical = try {
+                parent.canonicalPath
+            } catch (_: Exception) {
+                return null
+            }
+            val root = storageRootCanonical()
+            if (canonical == root || !canonical.startsWith("$root/")) return null
+            return canonical
+        }
+
+        return when (call.tool) {
+            "move_file" -> {
+                val source = parent(call.args.optString("source", ""))
+                val destination = parent(call.args.optString("destination", ""))
+                if (source != null && source == destination) source else null
+            }
+            "write_file", "edit_file", "mkdir" ->
+                parent(call.args.optString("path", ""))
+            else -> null
+        }
     }
 
     // =========================================================================

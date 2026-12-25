@@ -485,7 +485,9 @@ fun ChatScreen(
                         approval = approval,
                         onApprove = { viewModel.approveToolCall() },
                         onDeny = { viewModel.denyToolCall() },
-                        onOpenBrowser = { viewModel.setBrowserVisible(true) }
+                        onOpenBrowser = { viewModel.setBrowserVisible(true) },
+                        onApproveSession = { viewModel.approveToolCallForSession() },
+                        onApproveFolder = { viewModel.approveToolCallForFolder() }
                     )
                 } else if (!uiState.activeToolStatus.isNullOrBlank()) {
                     val isBrowserActive = uiState.activeToolStatus.contains("Браузер") ||
@@ -2524,7 +2526,9 @@ fun ToolApprovalCard(
     approval: PendingToolApproval,
     onApprove: () -> Unit,
     onDeny: () -> Unit,
-    onOpenBrowser: () -> Unit = {}
+    onOpenBrowser: () -> Unit = {},
+    onApproveSession: () -> Unit = {},
+    onApproveFolder: () -> Unit = {}
 ) {
     val borderColor = if (approval.isHighRisk) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
     val containerColor = if (approval.isHighRisk) {
@@ -2555,7 +2559,7 @@ fun ToolApprovalCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = approval.riskLabel,
+                    text = "${approval.riskClassLabel} · ${approval.riskLabel}",
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                     color = if (approval.isHighRisk) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                     modifier = Modifier.weight(1f)
@@ -2640,6 +2644,56 @@ fun ToolApprovalCard(
                 }
             }
 
+            if (approval.alwaysConfirm) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "⛔ Команда из чёрного списка: подтверждайте каждое выполнение.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+
+            if (approval.canGrantSession || approval.canGrantFolder) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Разрешить дальнейшие действия:",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (approval.canGrantSession) {
+                        OutlinedButton(
+                            onClick = onApproveSession,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Тот же вызов · сессия", fontSize = 11.sp)
+                        }
+                    }
+                    if (approval.canGrantFolder) {
+                        OutlinedButton(
+                            onClick = onApproveFolder,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("В папке · до конца чата", fontSize = 11.sp)
+                        }
+                    }
+                }
+                if (approval.folderPath.isNotBlank()) {
+                    Text(
+                        text = "Папка: ${approval.folderPath}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                    )
+                }
+            }
+
             Spacer(modifier = Modifier.height(10.dp))
 
             Row(
@@ -2663,7 +2717,7 @@ fun ToolApprovalCard(
                         ButtonDefaults.buttonColors()
                     }
                 ) {
-                    Text("✅ Разрешить", fontSize = 12.sp)
+                    Text("✅ Один раз", fontSize = 12.sp)
                 }
             }
         }
