@@ -253,13 +253,16 @@ adb push models_gguf/qwen2.5-1.5b-q4_k_m.gguf /sdcard/Download/
    после успешной signed CI-сборки.
 2. Запустите signed CI вручную и дождитесь результата `success`:
    ```bash
-   gh workflow run build-signed.yml --ref arena/4a55fab9-llm
+   gh workflow run build-signed.yml --ref "$(git branch --show-current)"
    ```
 3. Создайте тег с префиксом `v` и опубликуйте его:
    ```bash
-   git tag vX.Y.Z
+   git tag -a vX.Y.Z -m "Release vX.Y.Z"
    git push origin refs/tags/vX.Y.Z
    ```
+   Push тега сам запускает release workflow. Не запускайте `build-release.yml`
+   повторно через `workflow_dispatch`: concurrent-сборки могут перезаписать
+   одноимённые APK и `.sha256`.
 4. `.github/workflows/build-release.yml` автоматически:
    - настроит JDK 17, Android SDK, NDK 26.1 и CMake;
    - соберет APK через `gradle :app:assembleRelease` с постоянным release keystore;
@@ -268,8 +271,8 @@ adb push models_gguf/qwen2.5-1.5b-q4_k_m.gguf /sdcard/Download/
    - создаст **GitHub Release** `Release vX.Y.Z` с файлами
      `LLMNotes-vX.Y.Z.apk` и `LLMNotes-vX.Y.Z.apk.sha256`.
 
-Тег `v2.0.0` уже опубликован. Для текущего функционального изменения используется
-`v2.1.0` (`versionCode = 51`).
+Оба тега `v2.0.0` и `v2.1.0` уже опубликованы. Текущая версия — `v2.1.0`
+(`versionCode = 51`).
 
 ---
 
