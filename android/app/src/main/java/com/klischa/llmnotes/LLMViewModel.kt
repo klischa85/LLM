@@ -1960,6 +1960,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
 
+            val cap = modelClient.capabilities
             val maxSteps = if (agentEnabled) {
                 AgentStepLimit.forContext(cap.contextWindowTokens, cap.reservedOutputTokens)
             } else {
@@ -1969,7 +1970,6 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             session.initTodos(initialTodos)
             val isCancelledCheck: () -> Boolean =
                 { isRemoteCancelled || isLocalCancelled || !isActiveEpoch() }
-            val cap = modelClient.capabilities
             val config = AgentEngineConfig(
                 maxSteps = maxSteps,
                 agentEnabled = agentEnabled,
