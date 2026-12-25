@@ -78,6 +78,14 @@ class AgentSession {
         }
     }
 
+    /** Заменяет историю после компакции, сохраняя todo, шаги и счётчики. */
+    fun replaceHistory(messages: List<ApiChatMessage>) {
+        synchronized(lock) {
+            history.clear()
+            history.addAll(messages)
+        }
+    }
+
     /** Начальный снимок задач; системный блок уже собран вызывающей стороной. */
     fun initTodos(items: List<TodoItem>) {
         synchronized(lock) {

@@ -11,6 +11,7 @@ import android.util.Log
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.klischa.llmnotes.AgentTools
+import com.klischa.llmnotes.agent.ContextBuilder
 import com.klischa.llmnotes.agent.TextToolProtocol
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -851,7 +852,12 @@ class DeepSeekWebController(private val appContext: Context) {
                 val res = runCatching { AgentTools.execute(appContext, call) }.getOrNull()
                 val ok = res?.ok == true
                 observations.append("<tool_result tool=\"${call.tool}\" status=\"").append(if (ok) "ok" else "error").append("\">\n")
-                observations.append((res?.output ?: "Ошибка выполнения инструмента").take(MAX_OBSERVATION_CHARS))
+                observations.append(
+                    ContextBuilder.truncateText(
+                        res?.output ?: "Ошибка выполнения инструмента",
+                        MAX_OBSERVATION_CHARS
+                    )
+                )
                 observations.append("\n</tool_result>\n")
             }
 

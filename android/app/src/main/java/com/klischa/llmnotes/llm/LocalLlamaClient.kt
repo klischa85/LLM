@@ -26,6 +26,9 @@ class LocalLlamaClient(
         summarizeOnStepLimit = false,
         supportsVision = false,
         historyLimit = 6,
+        // nativeLoadModel создаёт контекст 4096; под ответ резервируем 2048 токенов.
+        contextWindowTokens = 4_096,
+        reservedOutputTokens = 2_048,
         compactSkills = true,
         observationMaxChars = 4000,
         malformedAnswerPreviewChars = 200,

@@ -41,7 +41,7 @@ interface AgentEventSink {
  * Поведение цикла, в котором облачный и локальный контуры раньше различались.
  * Значения по умолчанию — поведение облачного контура; локальный источник
  * получает свою конфигурацию в ViewModel. Этап 6 заменит часть флагов
- * настоящими стоп-условиями, Этап 2 — текстовый протокол на нативный.
+ * настоящими стоп-условиями.
  */
 data class AgentEngineConfig(
     val maxSteps: Int,
@@ -54,7 +54,7 @@ data class AgentEngineConfig(
     val supportsLengthContinuation: Boolean = false,
     /** Облако: на достижении лимита шагов — отдельный итоговый шаг вместо обрыва. */
     val summarizeOnStepLimit: Boolean = false,
-    /** Локальный контур обрезал наблюдение до 4000 символов; облако — нет. */
+    /** Локальный контур обрезает наблюдение до 4000; облако использует лимит Этапа 4. */
     val observationMaxChars: Int? = null,
     /** Облако: скриншоты браузерных инструментов отдаются модели, если провайдер видит изображения. */
     val supportsVision: Boolean = false,
@@ -118,6 +118,34 @@ object AgentEngine {
         var consecutiveRecoveries = 0
         var lengthContinuationUsed = false
 
+        /** Возвращает true, если компакция прервана отменой. */
+        suspend fun compactHistoryIfNeeded(): Boolean {
+            if (isCancelled() || !config.agentEnabled) return isCancelled()
+            val historyForBudget = session.history()
+            val capabilities = modelClient.capabilities
+            if (!ContextBuilder.shouldCompact(
+                    historyForBudget,
+                    capabilities.contextWindowTokens,
+                    capabilities.reservedOutputTokens
+                )
+            ) {
+                return false
+            }
+
+            // Summary идёт напрямую через ModelClient, поэтому компакция не рекурсивна.
+            sink.onStatus("Агент компактирует контекст...")
+            val compaction = Compactor.compact(
+                messages = historyForBudget,
+                modelClient = modelClient,
+                isCancelled = isCancelled
+            )
+            totalTokens += compaction.tokensUsed
+            session.addTokens(compaction.tokensUsed)
+            if (compaction.cancelled) return true
+            if (compaction.compacted) session.replaceHistory(compaction.history)
+            return isCancelled()
+        }
+
         fun publishLive(stepBuilder: StringBuilder, priorContinuationPrefix: String) {
             val elapsedSec = (System.currentTimeMillis() - startTime) / 1000f
             val speed = if (elapsedSec > 0.05f) totalTokens / elapsedSec else 0.0f
@@ -131,7 +159,8 @@ object AgentEngine {
         }
 
         for (step in 1..config.maxSteps) {
-            if (isCancelled()) break
+            if (compactHistoryIfNeeded()) break
+
             val stepBuilder = StringBuilder()
             val priorContinuationPrefix = if (accumulatedAnswerParts.isNotEmpty()) {
                 accumulatedAnswerParts.toString() + "\n"
@@ -196,8 +225,14 @@ object AgentEngine {
                             AgentTools.buildAssistantTurnForHistory(stepRaw, toolCalls)
                         )
                     )
-                    val observation = config.observationMaxChars?.let { batch.observation.take(it) }
-                        ?: batch.observation
+                    // Локальный контур сохраняет свой более строгий лимит 4000;
+                    // облачный получает общий лимит 8000 символов на результат.
+                    val observationLimit = config.observationMaxChars
+                        ?: ContextBuilder.DEFAULT_TOOL_RESULT_MAX_CHARS
+                    val observation = ContextBuilder.truncateToolObservations(
+                        batch.observation,
+                        observationLimit
+                    )
                     session.addHistory(
                         ApiChatMessage(
                             role = "user",
@@ -221,6 +256,7 @@ object AgentEngine {
                     )
                 )
                 session.addHistory(ApiChatMessage("user", config.stepLimitPrompt(config.maxSteps)))
+                if (compactHistoryIfNeeded()) break
                 sink.onStatus("Агент формирует итог...")
                 val summaryBuilder = StringBuilder()
                 modelClient.stream(

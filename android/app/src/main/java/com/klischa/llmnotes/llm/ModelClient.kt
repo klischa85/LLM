@@ -55,6 +55,10 @@ data class ModelCapabilities(
     val summarizeOnStepLimit: Boolean = true,
     val supportsVision: Boolean = true,
     val historyLimit: Int = 10,
+    /** Консервативный бюджет контекста для эвристики chars/4 (Этап 4). */
+    val contextWindowTokens: Int = 32_768,
+    /** Максимальный ответ, который нужно оставить в контекстном окне. */
+    val reservedOutputTokens: Int = 8_192,
     val compactSkills: Boolean = false,
     val observationMaxChars: Int? = null,
     val malformedAnswerPreviewChars: Int = 400,
