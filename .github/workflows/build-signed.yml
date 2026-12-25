@@ -117,7 +117,7 @@ jobs:
             echo "ANDROID_KEYSTORE_CERT_SHA256=$KEYSTORE_CERT_SHA256"
           } >> "$GITHUB_ENV"
 
-      - name: Build signed release APK
+      - name: Build signed release APK and run unit tests
         working-directory: android
         env:
           ANDROID_KEYSTORE_FILE: ${{ env.ANDROID_KEYSTORE_FILE }}
@@ -126,7 +126,7 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -o pipefail
-          ./gradlew :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log || {
+          ./gradlew :app:assembleRelease :app:testDebugUnitTest --no-daemon --stacktrace 2>&1 | tee build.log || {
             STATUS=${PIPESTATUS[0]}
             grep -E '(^e: |error:|FAILED|Exception|Compilation error)' build.log | tail -n 100 || true
             while IFS= read -r line; do
