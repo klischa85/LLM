@@ -10,6 +10,7 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Каталог поддерживаемых провайдеров LLM (офлайн GGUF, бесплатные облачные тарифы,
@@ -298,6 +299,10 @@ object OpenCodeClient {
     private val secureRandom = java.security.SecureRandom()
     private var lastTimestamp = 0L
     private var counter = 0L
+    private const val DEFAULT_CONTEXT_WINDOW_TOKENS = 32_768
+    private val modelContextWindows = ConcurrentHashMap<String, Int>()
+    private val loadedModelCatalogs = ConcurrentHashMap.newKeySet<String>()
+    private val loadingModelCatalogs = ConcurrentHashMap.newKeySet<String>()
 
     @Synchronized
     fun generateOpenCodeId(prefix: String, desc: Boolean): String {
@@ -526,6 +531,121 @@ object OpenCodeClient {
     }
 
     /**
+     * Context window reported by the provider for the selected model.
+     * The fallback preserves the previous conservative budget when a provider
+     * does not expose model metadata.
+     */
+    fun contextWindowTokens(
+        provider: LLMProviderType,
+        model: String,
+        customBaseUrl: String = ""
+    ): Int {
+        if (provider == LLMProviderType.LOCAL_GGUF) return 4_096
+        return reportedContextWindowTokens(provider, model, customBaseUrl)
+            ?: DEFAULT_CONTEXT_WINDOW_TOKENS
+    }
+
+    /**
+     * Loads the provider catalog once when an agent run needs model metadata.
+     * The catalog response is also used by the existing model picker.
+     */
+    fun ensureContextWindow(
+        provider: LLMProviderType,
+        apiKey: String,
+        model: String,
+        customBaseUrl: String = ""
+    ): Int? {
+        reportedContextWindowTokens(provider, model, customBaseUrl)?.let { return it }
+        if (provider == LLMProviderType.LOCAL_GGUF || provider == LLMProviderType.DEEPSEEK_WEB) return null
+        if (provider.requiresApiKey && apiKey.isBlank()) return null
+        if (resolveBaseUrl(provider, customBaseUrl).isBlank()) return null
+
+        val catalogKey = catalogKey(provider, customBaseUrl)
+        if (loadedModelCatalogs.contains(catalogKey)) {
+            return reportedContextWindowTokens(provider, model, customBaseUrl)
+        }
+        if (!loadingModelCatalogs.add(catalogKey)) {
+            return reportedContextWindowTokens(provider, model, customBaseUrl)
+        }
+        return try {
+            fetchModels(provider, apiKey, customBaseUrl)
+            loadedModelCatalogs.add(catalogKey)
+            reportedContextWindowTokens(provider, model, customBaseUrl)
+        } finally {
+            loadingModelCatalogs.remove(catalogKey)
+        }
+    }
+
+    private fun reportedContextWindowTokens(
+        provider: LLMProviderType,
+        model: String,
+        customBaseUrl: String
+    ): Int? = modelContextWindows[contextKey(provider, model, customBaseUrl)]
+
+    private fun catalogKey(provider: LLMProviderType, customBaseUrl: String): String =
+        "${provider.name}|${resolveBaseUrl(provider, customBaseUrl)}"
+
+    private fun contextKey(
+        provider: LLMProviderType,
+        model: String,
+        customBaseUrl: String
+    ): String = "${catalogKey(provider, customBaseUrl)}|${cleanModelId(provider, model)}"
+
+    private fun rememberContextWindow(
+        provider: LLMProviderType,
+        model: String,
+        customBaseUrl: String,
+        item: JSONObject?
+    ) {
+        val tokens = item?.let { extractContextWindowTokens(it) } ?: return
+        modelContextWindows[contextKey(provider, model, customBaseUrl)] = tokens
+    }
+
+    private fun extractContextWindowTokens(item: JSONObject): Int? {
+        val fields = listOf(
+            "context_length",
+            "contextLength",
+            "context_window_tokens",
+            "contextWindowTokens",
+            "max_context_tokens",
+            "maxContextTokens",
+            "max_input_tokens",
+            "maxInputTokens",
+            "context_window",
+            "max_context_length",
+            "maxContextLength"
+        )
+        for (field in fields) {
+            positiveTokenCount(item.opt(field))?.let { return it }
+        }
+        // OpenCode-compatible catalogs expose these values as limit.context.
+        for (containerName in listOf("limit", "limits", "context", "context_window")) {
+            val container = item.optJSONObject(containerName) ?: continue
+            for (field in listOf(
+                "context",
+                "context_length",
+                "context_window_tokens",
+                "context_window",
+                "max_context_tokens",
+                "max_input_tokens"
+            )) {
+                positiveTokenCount(container.opt(field))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun positiveTokenCount(value: Any?): Int? {
+        val tokens = when (value) {
+            is Number -> value.toLong()
+            is String -> value.trim().toLongOrNull()
+            else -> null
+        } ?: return null
+        if (tokens <= 0) return null
+        return tokens.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    /**
      * Запрос актуального каталога моделей с сервера провайдера (GET /models).
      */
     fun fetchModels(
@@ -581,7 +701,11 @@ object OpenCodeClient {
                     val item = array.optJSONObject(i)
                     val id = item?.optString("id")?.ifBlank { item.optString("name") }
                         ?: array.optString(i)
-                    if (id.isNotBlank()) list.add(cleanModelId(provider, id))
+                    if (id.isNotBlank()) {
+                        val cleanId = cleanModelId(provider, id)
+                        list.add(cleanId)
+                        rememberContextWindow(provider, cleanId, customBaseUrl, item)
+                    }
                 }
             } else if (trimmed.startsWith("{")) {
                 val json = JSONObject(trimmed)
@@ -591,7 +715,11 @@ object OpenCodeClient {
                         val item = array.optJSONObject(i)
                         val id = item?.optString("id")?.ifBlank { item.optString("name") }
                             ?: array.optString(i)
-                        if (id.isNotBlank()) list.add(cleanModelId(provider, id))
+                        if (id.isNotBlank()) {
+                            val cleanId = cleanModelId(provider, id)
+                            list.add(cleanId)
+                            rememberContextWindow(provider, cleanId, customBaseUrl, item)
+                        }
                     }
                 }
             }

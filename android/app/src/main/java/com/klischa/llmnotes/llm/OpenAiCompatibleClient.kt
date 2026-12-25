@@ -23,7 +23,14 @@ class OpenAiCompatibleClient(
 
     override val id: String = "openai-compatible:${provider.name.lowercase()}"
 
+    private val contextWindowTokens = OpenCodeClient.contextWindowTokens(provider, model, customBaseUrl)
+    private val reservedOutputTokens = (contextWindowTokens / 4)
+        .coerceIn(1_024, 8_192)
+        .coerceAtMost((contextWindowTokens / 2).coerceAtLeast(1))
+
     override val capabilities: ModelCapabilities = ModelCapabilities(
+        contextWindowTokens = contextWindowTokens,
+        reservedOutputTokens = reservedOutputTokens,
         isLocal = false,
         // Нативный Anthropic Messages API пока не парсит tool_use — текстовый протокол.
         supportsNativeToolCalls = !provider.isAnthropicNative,

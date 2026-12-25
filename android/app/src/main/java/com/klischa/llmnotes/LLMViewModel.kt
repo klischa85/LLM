@@ -11,6 +11,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.klischa.llmnotes.agent.AgentEngine
 import com.klischa.llmnotes.agent.AgentEngineConfig
+import com.klischa.llmnotes.agent.AgentStepLimit
 import com.klischa.llmnotes.agent.AgentEventSink
 import com.klischa.llmnotes.agent.AgentExecutionMode
 import com.klischa.llmnotes.agent.AgentSession
@@ -209,7 +210,6 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val TAG = "LLMViewModel"
-        private const val MAX_AGENT_STEPS = 20
         private const val AGENT_TOOL_TIMEOUT_MS = 30_000L
         private const val MAX_CONSECUTIVE_IDENTICAL_CALLS = 3
         private const val MAX_CONSECUTIVE_RECOVERIES = 2
@@ -1808,6 +1808,19 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 newId
             }
 
+            // The provider catalog is the source of the model context budget.
+            // This is a background request and is skipped for local/web transports.
+            if (agentEnabled && activeProvider != LLMProviderType.LOCAL_GGUF &&
+                activeProvider != LLMProviderType.DEEPSEEK_WEB
+            ) {
+                OpenCodeClient.ensureContextWindow(
+                    provider = activeProvider,
+                    apiKey = activeApiKey,
+                    model = activeRemoteModel,
+                    customBaseUrl = activeCustomBaseUrl
+                )
+            }
+
             // Единый транспорт: дальше в sendMessage провайдер не проверяется —
             // поведение берётся из modelClient.capabilities.
             val modelClient: ModelClient = ModelClientFactory.create(
@@ -1947,7 +1960,11 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
 
-            val maxSteps = if (agentEnabled) MAX_AGENT_STEPS else 1
+            val maxSteps = if (agentEnabled) {
+                AgentStepLimit.forContext(cap.contextWindowTokens, cap.reservedOutputTokens)
+            } else {
+                1
+            }
             val session = AgentSession()
             session.initTodos(initialTodos)
             val isCancelledCheck: () -> Boolean =
