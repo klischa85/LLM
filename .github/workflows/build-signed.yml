@@ -124,7 +124,17 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log || {
+            STATUS=${PIPESTATUS[0]}
+            grep -E '(^e: |error:|FAILED|Exception|Compilation error)' build.log | tail -n 100 || true
+            while IFS= read -r line; do
+              echo "::error title=GradleBuildError::${line}"
+            done < <(grep -E '(^e: |error:|FAILED|Exception|Compilation error)' build.log | tail -n 40 || true)
+            tail -n 60 build.log
+            exit "$STATUS"
+          }
 
       - name: Verify APK certificate and prepare artifact
         run: |
