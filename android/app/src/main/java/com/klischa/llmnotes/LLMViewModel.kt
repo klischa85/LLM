@@ -265,7 +265,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     init {
         loadChatSessions()
         initProviderSettings()
-        cleanupRetainedToolOutputs(File(getApplication().filesDir, "tool-output"))
+        cleanupRetainedToolOutputs(File(getApplication<Application>().filesDir, "tool-output"))
     }
 
     private fun buildIdleStatus(state: UiState): String {
@@ -2310,7 +2310,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         if (truncated == result.output) return result
 
         val outputPath = try {
-            val directory = File(getApplication().filesDir, "tool-output")
+            val directory = File(getApplication<Application>().filesDir, "tool-output")
             cleanupRetainedToolOutputs(directory)
             if (!directory.isDirectory && !directory.mkdirs()) null
             else {
