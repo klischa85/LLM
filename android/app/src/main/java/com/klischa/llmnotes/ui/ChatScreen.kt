@@ -386,7 +386,7 @@ fun ChatScreen(
                     uiState = uiState,
                     browserState = browserState,
                     onToggleThinking = { viewModel.toggleThinkingEnabled() },
-                    onTogglePlanOnly = { viewModel.togglePlanOnlyMode() },
+                    onToggleExecutionMode = { viewModel.toggleExecutionMode() },
                     onOpenSkills = { viewModel.setSkillsDialogVisible(true) },
                     onOpenBrowser = { viewModel.setBrowserVisible(true) },
                     onOpenProviders = { viewModel.setProviderDialogVisible(true) },
@@ -478,12 +478,14 @@ fun ChatScreen(
                 onReturnToChat = { viewModel.returnToChatFromWeb() },
                 toolLoopEnabled = uiState.deepSeekToolLoopEnabled,
                 enabledTools = uiState.deepSeekEnabledTools,
+                executionMode = uiState.executionMode,
                 systemPrefix = buildDeepSeekSystemPrefix(
                     skillsEnabled = uiState.deepSeekSkillsEnabled,
                     skills = uiState.skills,
                     userPrompt = uiState.deepSeekWebSeedPrompt,
                     termuxStatus = uiState.termuxStatus,
-                    searchEngine = uiState.browserSearchEngine
+                    searchEngine = uiState.browserSearchEngine,
+                    executionMode = uiState.executionMode
                 )
             )
         }

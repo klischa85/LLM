@@ -11,6 +11,7 @@ import android.util.Log
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.klischa.llmnotes.AgentTools
+import com.klischa.llmnotes.agent.AgentExecutionMode
 import com.klischa.llmnotes.agent.ContextBuilder
 import com.klischa.llmnotes.agent.TextToolProtocol
 import kotlinx.coroutines.Dispatchers
@@ -740,7 +741,8 @@ class DeepSeekWebController(private val appContext: Context) {
         val enabledTools: Set<String>,
         val maxIterations: Int = 8,
         val maxCalls: Int = 20,
-        val enableSkills: Boolean = false
+        val enableSkills: Boolean = false,
+        val executionMode: AgentExecutionMode = AgentExecutionMode.BUILD
     )
 
     /** Итог одного прогона tool-loop. */
@@ -772,8 +774,15 @@ class DeepSeekWebController(private val appContext: Context) {
         var finalText = ""
         var parseRetryUsed = false
 
-        val firstMessage = if (systemPrefix.isBlank()) userPrompt
-                           else systemPrefix.trimEnd() + "\n\n" + userPrompt
+        val firstMessage = if (policy.executionMode == AgentExecutionMode.PLAN) {
+            // Do not forward a BUILD agent/skill prefix into a PLAN request.
+            "РЕЖИМ ПЛАНА: не вызывай инструменты и не выполняй действия. " +
+                "Дай пошаговый план с рисками и ожидаемыми результатами.\n\n" + userPrompt
+        } else if (systemPrefix.isBlank()) {
+            userPrompt
+        } else {
+            systemPrefix.trimEnd() + "\n\n" + userPrompt
+        }
 
         val firstReport = sendMessageChecked(web, firstMessage)
         if (!firstReport.ok) {
@@ -803,6 +812,13 @@ class DeepSeekWebController(private val appContext: Context) {
                 )
             }
             lastAnswer = answer
+
+            // PLAN is a hard policy boundary for the separate WebView loop too:
+            // never parse, retry, or execute a tool call in this mode.
+            if (policy.executionMode == AgentExecutionMode.PLAN) {
+                val planText = AgentTools.stripToolCallBlocks(answer).trim().ifEmpty { answer.trim() }
+                return ToolLoopOutcome(planText, iteration, callsUsed)
+            }
 
             // Строгий текстовый протокол (Этап 2): один ретрай при ошибке парсинга.
             val parsed = TextToolProtocol.parse(answer, allowedTools = policy.enabledTools)

@@ -14,6 +14,7 @@ import com.klischa.llmnotes.AgentSkill
 import com.klischa.llmnotes.AgentTools
 import com.klischa.llmnotes.SkillManager
 import com.klischa.llmnotes.TermuxStatus
+import com.klischa.llmnotes.agent.AgentExecutionMode
 import com.klischa.llmnotes.browser.BrowserSearchEngine
 import com.klischa.llmnotes.web.DeepSeekWebController
 
@@ -29,14 +30,16 @@ fun buildDeepSeekSystemPrefix(
     skills: List<AgentSkill>,
     userPrompt: String,
     termuxStatus: TermuxStatus,
-    searchEngine: BrowserSearchEngine
+    searchEngine: BrowserSearchEngine,
+    executionMode: AgentExecutionMode = AgentExecutionMode.BUILD
 ): String {
     // В веб-tool-loop нет chatId для персистентного todo; Этап 3 включает его
     // только в нативном AgentEngine, чтобы не обещать недоступный инструмент.
     val agentBlock = AgentTools.buildAgentSystemPrompt(
         termuxStatus = termuxStatus,
         searchEngine = searchEngine,
-        includeTodoWrite = false
+        includeTodoWrite = false,
+        executionMode = executionMode
     )
     val skillsBlock = if (skillsEnabled) {
         SkillManager.resolveSkillsForPrompt(

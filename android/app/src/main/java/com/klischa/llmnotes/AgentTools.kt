@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaScannerConnection
 import android.os.Environment
 import android.util.Log
+import com.klischa.llmnotes.agent.AgentExecutionMode
 import com.klischa.llmnotes.agent.TodoPrompt
 import com.klischa.llmnotes.agent.ToolRegistry
 import com.klischa.llmnotes.agent.ToolRisk
@@ -159,8 +160,19 @@ object AgentTools {
         termuxStatus: TermuxStatus,
         searchEngine: BrowserSearchEngine = BrowserSearchEngine.DUCKDUCKGO,
         todos: List<TodoItem> = emptyList(),
-        includeTodoWrite: Boolean = true
+        includeTodoWrite: Boolean = true,
+        executionMode: AgentExecutionMode = AgentExecutionMode.BUILD
     ): String {
+        if (executionMode == AgentExecutionMode.PLAN) {
+            // Do not include the BUILD tool schema, protocol examples, Termux or
+            // browser instructions in PLAN. The engine also blocks every call.
+            return """
+[РЕЖИМ ПЛАНА — БЕЗ ВЫПОЛНЕНИЯ ДЕЙСТВИЙ]
+Не изменяй файлы, задачи, браузер или Termux. Не вызывай инструменты и не открывай сайты.
+Проанализируй задачу и дай пошаговый план с рисками и ожидаемыми результатами.
+Выполнение возможно только после явного переключения пользователя в режим BUILD.
+            """.trimIndent()
+        }
         val rootPath = storageRootCanonical()
         val todoRule = if (includeTodoWrite) {
             "- Для планирования и изменения статусов используй todo_write; передавай полный список задач, а не только изменённый элемент.\n"

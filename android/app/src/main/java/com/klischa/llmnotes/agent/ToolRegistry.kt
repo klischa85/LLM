@@ -430,8 +430,13 @@ object ToolRegistry {
      * Номерованный список инструментов для системного промпта текстового протокола,
      * сгенерированный из реестра (группы: файлы/Termux и браузер).
      */
-    fun promptSection(includeTodoWrite: Boolean = true): String {
-        val source = if (includeTodoWrite) all else all.filter { it.name != "todo_write" }
+    fun promptSection(
+        includeTodoWrite: Boolean = true,
+        allowedTools: Set<String>? = null
+    ): String {
+        var source = if (includeTodoWrite) all else all.filter { it.name != "todo_write" }
+        val allowed = allowedTools
+        if (allowed != null) source = source.filter { it.name in allowed }
         val fileTools = source.filter { !it.name.startsWith("browser_") }
         val browserTools = source.filter { it.name.startsWith("browser_") }
         fun render(tools: List<ToolDefinition>, startIndex: Int): String = buildString {

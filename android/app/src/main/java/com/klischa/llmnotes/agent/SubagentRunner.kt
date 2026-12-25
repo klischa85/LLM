@@ -25,6 +25,9 @@ object SubagentRunner {
     private const val SUBAGENT_RUN_TIMEOUT_MS = 60_000L
     private const val SUBAGENT_TOOL_TIMEOUT_MS = 15_000L
     private val READ_ONLY_TOOLS = setOf("list_dir", "read_file", "search_files", "file_info")
+    // MCP is represented by one registry-independent tool; its executor still
+    // verifies each server/tool pair against readOnlyHint.
+    private val ALLOWED_TOOLS = READ_ONLY_TOOLS + "mcp_call"
 
     suspend fun run(
         context: Context,
@@ -52,13 +55,13 @@ object SubagentRunner {
                 )
         }
         val session = AgentSession()
-        val executor = ReadOnlySubagentExecutor(context, chatId, session, isCancelled)
+        // Do not give the isolated executor the parent's mutable chat context.
+        val executor = ReadOnlySubagentExecutor(context, session)
         val capabilities = modelClient.capabilities
         val config = AgentEngineConfig(
             maxSteps = MAX_SUBAGENT_STEPS,
             maxConsecutiveRecoveries = 1,
             agentEnabled = true,
-            planOnlyMode = false,
             executionMode = AgentExecutionMode.BUILD,
             supportsNativeToolCalls = capabilities.supportsNativeToolCalls,
             supportsLengthContinuation = false,
@@ -69,7 +72,7 @@ object SubagentRunner {
             maxTokens = 1024,
             maxConsecutiveIdenticalCalls = 2,
             toolTimeoutMs = SUBAGENT_TOOL_TIMEOUT_MS,
-            allowedToolNames = READ_ONLY_TOOLS
+            allowedToolNames = ALLOWED_TOOLS
         )
         val skillBlock = selectedSkill?.let {
             "Специализация субагента: ${it.name}\n${it.description}\n${it.instructions}"
@@ -78,8 +81,12 @@ object SubagentRunner {
         val systemPrompt = listOf(
             "Ты изолированный субагент родительского агента. Работай только с read-only инструментами. " +
                 "Не изменяй файлы, todo, браузер, Termux и не вызывай delegate_task.",
+            "Для вызова инструмента выводи строго <tool_call>{\"tool\": \"имя\", \"args\": {...}}</tool_call>. " +
+                "Разрешены только list_dir, read_file, search_files, file_info и MCP с readOnlyHint=true. " +
+                "Любое другое действие запрещено и будет отклонено без выполнения.",
+            ToolRegistry.promptSection(allowedTools = READ_ONLY_TOOLS),
             skillBlock,
-            McpManager.promptForTools(readOnlyMcpTools),
+            McpManager.promptForTools(readOnlyMcpTools, readOnlyOnly = true),
             "Если нужного read-only инструмента нет, сообщи об этом родителю вместо выполнения действия."
         ).filter { it.isNotBlank() }.joinToString("\n\n")
         val userPrompt = buildString {
@@ -111,15 +118,26 @@ object SubagentRunner {
                 output = "Субагент не завершился за ${SUBAGENT_RUN_TIMEOUT_MS / 1000} с."
             )
 
-            val answer = ThoughtParser.parse(result.finalText, isStreaming = false).answerText
+            val parsedAnswer = ThoughtParser.parse(result.finalText, isStreaming = false).answerText
                 .ifBlank { result.finalText }
-                .ifBlank { "Субагент завершился без итогового текста." }
+                .trim()
+            val answer = parsedAnswer.ifBlank { "Субагент завершился без итогового текста." }
             val actions = result.steps.count { it.tool != "model" }
+            val deniedActions = result.steps.count { it.status == "denied" }
+            val failedActions = result.steps.count { it.tool != "model" && it.status == "error" }
+            val details = buildString {
+                if (deniedActions > 0) append(" Запрещено действий: $deniedActions.")
+                if (failedActions > 0) append(" Ошибок инструментов: $failedActions.")
+                if (result.stopReason != null) append(" Причина остановки: ${result.stopReason}.")
+            }
+            val outputText = answer + (if (details.isNotBlank()) "\n$details" else "")
             AgentToolResult(
                 tool = "delegate_task",
-                ok = !result.cancelled && answer.isNotBlank(),
-                summary = "Субагент ${selectedSkill?.name ?: "общий"}: $actions действий, ${result.totalTokens} токенов",
-                output = answer.take(4000)
+                ok = !result.cancelled && result.stopReason == null &&
+                    deniedActions == 0 && failedActions == 0 && parsedAnswer.isNotBlank(),
+                summary = "Субагент ${selectedSkill?.name ?: "общий"}: $actions действий, " +
+                    "${result.totalTokens} токенов$details",
+                output = outputText.take(4000)
             )
         } catch (e: CancellationException) {
             throw e
@@ -147,9 +165,7 @@ object SubagentRunner {
     /** Executes only read-only tools and records the subagent's own trace in its session. */
     private class ReadOnlySubagentExecutor(
         private val context: Context,
-        private val chatId: String,
-        private val session: AgentSession,
-        private val isCancelled: () -> Boolean
+        private val session: AgentSession
     ) : AgentToolExecutor {
         override val timeoutIncludesApproval: Boolean get() = false
 
@@ -176,7 +192,9 @@ object SubagentRunner {
                 } else {
                     val executed = try {
                         withTimeoutOrNull(SUBAGENT_TOOL_TIMEOUT_MS) {
-                            AgentTools.execute(context, call, chatId = chatId)
+                            // A blank chatId is an additional guard against todo_write:
+                            // even a policy bypass cannot modify the parent's todos.
+                            AgentTools.execute(context, call, chatId = "")
                         }
                     } catch (e: CancellationException) {
                         throw e
@@ -220,11 +238,12 @@ object SubagentRunner {
         }
 
         private fun isAllowed(call: AgentToolCall): Boolean = when (call.tool) {
-            "mcp_call" -> McpManager.isReadOnly(
+            "mcp_call" -> call.tool in ALLOWED_TOOLS && McpManager.isReadOnly(
                 call.args.optString("server_id"),
                 call.args.optString("tool")
             )
-            else -> ToolRegistry.riskOf(call.tool) == ToolRisk.READ_ONLY && call.tool in READ_ONLY_TOOLS
+            else -> call.tool in ALLOWED_TOOLS &&
+                ToolRegistry.riskOf(call.tool) == ToolRisk.READ_ONLY && call.tool in READ_ONLY_TOOLS
         }
     }
 }

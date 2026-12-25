@@ -1,6 +1,7 @@
 package com.klischa.llmnotes.agent
 
 import com.klischa.llmnotes.AgentToolCall
+import com.klischa.llmnotes.AgentToolResult
 import com.klischa.llmnotes.AgentTools
 import com.klischa.llmnotes.ThoughtParser
 import com.klischa.llmnotes.api.ApiChatMessage
@@ -64,7 +65,8 @@ data class AgentEngineConfig(
     val maxSteps: Int,
     val maxConsecutiveRecoveries: Int = 2,
     val agentEnabled: Boolean = true,
-    val planOnlyMode: Boolean = false,
+    /** PLAN produces a plan only; BUILD applies the normal tool policy. */
+    val executionMode: AgentExecutionMode = AgentExecutionMode.BUILD,
     /** Облако: нативные `tool_calls` допустимы как запасной источник вызовов. */
     val supportsNativeToolCalls: Boolean = false,
     /** Облако: продолжение ответа, оборванного по лимиту длины (`finishReason == "length"`). */
@@ -92,13 +94,16 @@ data class AgentEngineConfig(
     val maxConsecutiveIdenticalCalls: Int = 3,
     /** Таймаут фактического выполнения инструмента; ожидание одобрения не включено. */
     val toolTimeoutMs: Long = 30_000L,
-    /** Formal PLAN/BUILD mode; null preserves the legacy planOnlyMode flag. */
-    val executionMode: AgentExecutionMode? = null,
-    /** Optional allowlist used by restricted subagent sessions. Null means all registry tools. */
+    /** Optional allowlist used by restricted subagent sessions. Null means all tools. */
     val allowedToolNames: Set<String>? = null
 ) {
-    val effectiveExecutionMode: AgentExecutionMode
-        get() = executionMode ?: if (planOnlyMode) AgentExecutionMode.PLAN else AgentExecutionMode.BUILD
+    /** Central execution guard; native calls and text fallback both honor it. */
+    val toolExecutionEnabled: Boolean
+        get() = agentEnabled && executionMode == AgentExecutionMode.BUILD
+
+    /** Applies the optional session allowlist to both native and textual calls. */
+    fun allowsTool(name: String): Boolean =
+        allowedToolNames == null || name in allowedToolNames
 }
 
 /** Итог запуска движка. Сохранение в БД и виджет — ответственность вызывающего. */
@@ -135,8 +140,7 @@ object AgentEngine {
         session.initHistory(initialHistory)
         // Нативные tools — только клиентам, которые их поддерживают; остальные
         // (локальная модель, Anthropic) работают по текстовому протоколу.
-        val tools: List<ToolDefinition> = if (config.agentEnabled &&
-            config.effectiveExecutionMode == AgentExecutionMode.BUILD &&
+        val tools: List<ToolDefinition> = if (config.toolExecutionEnabled &&
             config.supportsNativeToolCalls
         ) {
             val allowedToolNames = config.allowedToolNames
@@ -267,6 +271,48 @@ object AgentEngine {
             consecutiveIdenticalCalls = 0
         }
 
+        /** Records denied calls without invoking the real tool executor. */
+        fun recordDeniedCalls(
+            calls: List<AgentToolCall>,
+            reasoningText: String,
+            modelStep: Int,
+            tokens: Int?
+        ): AgentToolBatchResult {
+            if (calls.isEmpty()) return AgentToolBatchResult("")
+            val allowedDescription = config.allowedToolNames?.sorted()?.joinToString().orEmpty()
+            val observations = StringBuilder()
+            for (call in calls) {
+                val output = "Вызов '${call.tool}' запрещён политикой изолированной сессии " +
+                    "и не был выполнен." +
+                    if (allowedDescription.isNotBlank()) " Разрешены: $allowedDescription." else ""
+                val result = AgentToolResult(
+                    tool = call.tool,
+                    ok = false,
+                    summary = "Запрещено политикой: ${call.tool}",
+                    output = output
+                )
+                session.addToolCall(call)
+                session.addToolResult(result)
+                session.addStep(
+                    com.klischa.llmnotes.AgentStepLog(
+                        index = session.steps().size + 1,
+                        tool = call.tool,
+                        status = "denied",
+                        summary = result.summary,
+                        argsPreview = AgentTools.formatArgsForDisplay(call).take(2000),
+                        output = result.output.take(4000),
+                        reasoning = reasoningText,
+                        tokens = tokens,
+                        modelStep = modelStep
+                    )
+                )
+                observations.append("<tool_result tool=\"${call.tool}\" status=\"denied\">\n")
+                observations.append(output)
+                observations.append("\n</tool_result>\n")
+            }
+            return AgentToolBatchResult(observations.toString().trim())
+        }
+
         /**
          * Проверяет пакет атомарно: при третьем подряд одинаковом вызове пакет
          * не выполняется, поэтому побочный эффект третьего вызова невозможен.
@@ -322,21 +368,26 @@ object AgentEngine {
                 break
             }
 
-            val extraction = if (config.agentEnabled &&
-                config.effectiveExecutionMode == AgentExecutionMode.BUILD && !isCancelled()
-            ) {
+            val extraction = if (config.toolExecutionEnabled && !isCancelled()) {
                 AgentTools.extractToolCallsDetailed(stepRaw)
             } else {
                 com.klischa.llmnotes.ToolCallExtraction(emptyList())
             }
-            // Нативные tool_calls авторитетны (их прислал провайдер); текстовый
-            // <tool_call> — резервный путь для моделей, которые их не вернули.
-            val toolCalls = when {
-                config.supportsNativeToolCalls && !isCancelled() &&
-                    outcome.nativeToolCalls.isNotEmpty() -> outcome.nativeToolCalls
+            // Native tool_calls are authoritative; textual <tool_call> is the
+            // fallback. PLAN never enters either path, even if a provider returns
+            // an unsolicited native call.
+            val toolCalls = if (!config.toolExecutionEnabled || isCancelled()) {
+                emptyList()
+            } else when {
+                config.supportsNativeToolCalls && outcome.nativeToolCalls.isNotEmpty() ->
+                    outcome.nativeToolCalls
                 extraction.calls.isNotEmpty() -> extraction.calls
                 else -> emptyList()
             }
+            // Keep denied calls visible to the model and trace, but never pass
+            // them to an executor. This is important for restricted subagents.
+            val allowedToolCalls = toolCalls.filter { config.allowsTool(it.tool) }
+            val deniedToolCalls = toolCalls.filterNot { config.allowsTool(it.tool) }
 
             val parsedStepForTrace = ThoughtParser.parse(stepRaw, isStreaming = false)
             val stepReasoning = parsedStepForTrace.thinkingText.orEmpty()
@@ -364,6 +415,12 @@ object AgentEngine {
             if (toolCalls.isNotEmpty()) {
                 consecutiveRecoveries = 0
                 accumulatedAnswerParts = StringBuilder()
+                val deniedBatch = recordDeniedCalls(
+                    calls = deniedToolCalls,
+                    reasoningText = stepReasoning,
+                    modelStep = step,
+                    tokens = modelStepTokens
+                )
 
                 val repeatedCall = findRepeatedCall(toolCalls)
                 if (repeatedCall != null) {
@@ -375,42 +432,59 @@ object AgentEngine {
                 }
 
                 if (step < config.maxSteps) {
-                    val executedBatch = try {
-                        if (config.toolTimeoutMs > 0 && toolExecutor.timeoutIncludesApproval) {
-                            withTimeoutOrNull(config.toolTimeoutMs) {
+                    val executedBatch = if (allowedToolCalls.isEmpty()) {
+                        AgentToolBatchResult("")
+                    } else {
+                        try {
+                            if (config.toolTimeoutMs > 0 && toolExecutor.timeoutIncludesApproval) {
+                                withTimeoutOrNull(config.toolTimeoutMs) {
+                                    toolExecutor.executeBatch(
+                                        calls = allowedToolCalls,
+                                        reasoningText = stepReasoning,
+                                        isCancelled = isCancelled,
+                                        modelStep = step,
+                                        tokens = modelStepTokens
+                                    )
+                                }
+                            } else {
                                 toolExecutor.executeBatch(
-                                    calls = toolCalls,
+                                    calls = allowedToolCalls,
                                     reasoningText = stepReasoning,
                                     isCancelled = isCancelled,
                                     modelStep = step,
                                     tokens = modelStepTokens
                                 )
                             }
-                        } else {
-                            toolExecutor.executeBatch(
-                                calls = toolCalls,
-                                reasoningText = stepReasoning,
-                                isCancelled = isCancelled,
-                                modelStep = step,
-                                tokens = modelStepTokens
+                        } catch (e: TimeoutCancellationException) {
+                            if (isCancelled()) throw e
+                            null
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (isCancelled()) throw e
+                            AgentToolBatchResult(
+                                observation = toolErrorObservation(
+                                    allowedToolCalls,
+                                    e.message ?: e.javaClass.simpleName
+                                )
                             )
                         }
-                    } catch (e: TimeoutCancellationException) {
-                        if (isCancelled()) throw e
-                        null
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        if (isCancelled()) throw e
+                    }
+                    val completedBatch = executedBatch ?: if (allowedToolCalls.isEmpty()) {
+                        AgentToolBatchResult("")
+                    } else {
                         AgentToolBatchResult(
                             observation = toolErrorObservation(
-                                toolCalls,
-                                e.message ?: e.javaClass.simpleName
+                                allowedToolCalls,
+                                "Таймаут выполнения batch инструментов"
                             )
                         )
                     }
-                    val batch = executedBatch ?: AgentToolBatchResult(
-                        observation = toolErrorObservation(toolCalls, "Таймаут выполнения batch инструментов")
+                    val batch = AgentToolBatchResult(
+                        observation = listOf(deniedBatch.observation, completedBatch.observation)
+                            .filter { it.isNotBlank() }
+                            .joinToString("\n"),
+                        imageDataUrls = completedBatch.imageDataUrls
                     )
                     if (isCancelled()) break
 
@@ -499,7 +573,7 @@ object AgentEngine {
             if (config.agentEnabled && !isCancelled() && step < config.maxSteps) {
                 val parsedStep = parsedStepForTrace
 
-                if (extraction.hadMalformedAttempt &&
+                if (config.toolExecutionEnabled && extraction.hadMalformedAttempt &&
                     consecutiveRecoveries < config.maxConsecutiveRecoveries
                 ) {
                     consecutiveRecoveries++
@@ -520,7 +594,13 @@ object AgentEngine {
                     consecutiveRecoveries++
                     // Строгое чередование user -> assistant -> user (важно для DeepSeek R1 / Anthropic / Qwen).
                     session.addHistory(ApiChatMessage("assistant", "(рассуждение завершено)"))
-                    session.addHistory(ApiChatMessage("user", config.blankPrompt(outcome.finishReason)))
+                    val recoveryPrompt = if (config.executionMode == AgentExecutionMode.PLAN) {
+                        "Ответ получился пустым. Дай пошаговый план с рисками и ожидаемыми результатами. " +
+                            "Не вызывай инструменты и не выполняй действия."
+                    } else {
+                        config.blankPrompt(outcome.finishReason)
+                    }
+                    session.addHistory(ApiChatMessage("user", recoveryPrompt))
                     sink.onStatus(config.blankStatus)
                     continue
                 }

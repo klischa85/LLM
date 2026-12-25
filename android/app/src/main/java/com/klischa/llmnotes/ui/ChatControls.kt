@@ -20,6 +20,7 @@ import com.klischa.llmnotes.browser.BrowserUiState
 import com.klischa.llmnotes.LLMViewModel
 import com.klischa.llmnotes.SystemPromptPreset
 import com.klischa.llmnotes.UiState
+import com.klischa.llmnotes.agent.AgentExecutionMode
 import com.klischa.llmnotes.api.LLMProviderType
 
 @Composable
@@ -127,7 +128,7 @@ fun QuickControlsBar(
     uiState: UiState,
     browserState: BrowserUiState,
     onToggleThinking: () -> Unit,
-    onTogglePlanOnly: () -> Unit,
+    onToggleExecutionMode: () -> Unit,
     onOpenSkills: () -> Unit,
     onOpenBrowser: () -> Unit,
     onOpenProviders: () -> Unit,
@@ -153,13 +154,14 @@ fun QuickControlsBar(
             }
         )
 
-        // Безопасное планирование без инструментов/изменений, либо исполнение в Direct.
+        // PLAN is a planning-only mode, not a read-only tool session.
+        val planSelected = uiState.executionMode == AgentExecutionMode.PLAN
         FilterChip(
-            selected = uiState.planOnlyMode,
-            onClick = onTogglePlanOnly,
+            selected = planSelected,
+            onClick = onToggleExecutionMode,
             label = {
                 Text(
-                    text = if (uiState.planOnlyMode) "📝 Plan: только чтение" else "⚡ Build: выполнять",
+                    text = if (planSelected) "📝 Plan: без инструментов" else "⚡ Build: выполнять",
                     fontSize = 11.sp
                 )
             }

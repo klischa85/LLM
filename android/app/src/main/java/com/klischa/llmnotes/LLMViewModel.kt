@@ -145,8 +145,8 @@ data class UiState(
     val threadCount: Int = 2, // Оптимум 2 ядра Cortex-A76 для Helio G99
     val temperature: Float = 0.6f,
     val topP: Float = 0.9f,
-    // Режим агента: PLAN формирует только план и никогда не запускает инструменты; DIRECT выполняет действия.
-    val planOnlyMode: Boolean = false,
+    // Formal execution mode: PLAN never executes tools; BUILD uses the normal tool policy.
+    val executionMode: AgentExecutionMode = AgentExecutionMode.BUILD,
     // Режим агента (работа с файлами устройства, встроенным браузером и Termux RUN_COMMAND)
     val agentModeEnabled: Boolean = true,
     val agentConfirmationMode: AgentConfirmationMode = AgentConfirmationMode.CONFIRM_DESTRUCTIVE,
@@ -226,7 +226,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         private const val PREF_GROQ_MODEL = "groq_model"
         private const val PREF_CUSTOM_BASE_URL = "custom_openai_base_url"
         private const val PREF_THINKING_ENABLED = "thinking_enabled"
-        private const val PREF_PLAN_ONLY_MODE = "plan_only_mode"
+        private const val PREF_PLAN_ONLY_MODE = "plan_only_mode" // legacy preference
+        private const val PREF_EXECUTION_MODE = "execution_mode"
         private const val PREF_AGENT_MODE_ENABLED = "agent_mode_enabled"
         private const val PREF_AGENT_CONFIRM_MODE = "agent_confirm_mode"
         private const val PREF_BROWSER_SEARCH_ENGINE = "browser_search_engine"
@@ -317,7 +318,23 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         }
         val customBaseUrl = prefs.getString(PREF_CUSTOM_BASE_URL, "") ?: ""
         val thinkingEnabled = prefs.getBoolean(PREF_THINKING_ENABLED, true)
-        val planOnlyMode = prefs.getBoolean(PREF_PLAN_ONLY_MODE, false)
+        // New installations use the formal enum preference. Keep the old boolean
+        // as a migration fallback so existing PLAN users do not lose their mode.
+        val savedExecutionMode = prefs.getString(PREF_EXECUTION_MODE, null)
+        val executionMode = if (savedExecutionMode.isNullOrBlank()) {
+            if (prefs.getBoolean(PREF_PLAN_ONLY_MODE, false)) {
+                AgentExecutionMode.PLAN
+            } else {
+                AgentExecutionMode.BUILD
+            }
+        } else {
+            try {
+                AgentExecutionMode.valueOf(savedExecutionMode.orEmpty())
+            } catch (_: Exception) {
+                // Fail closed if a preference is corrupt; never enable tools by accident.
+                AgentExecutionMode.PLAN
+            }
+        }
         val selectedModel = getSavedModelForProvider(prefs, provider)
         val models = OpenCodeClient.getDefaultModels(provider)
         val loadedSkills = SkillManager.loadSkills(app)
@@ -352,7 +369,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 openCodeSelectedModel = selectedModel,
                 openCodeAvailableModels = models,
                 thinkingEnabled = thinkingEnabled,
-                planOnlyMode = planOnlyMode,
+                executionMode = executionMode,
                 skills = loadedSkills,
                 agentModeEnabled = agentEnabled,
                 agentConfirmationMode = confirmMode,
@@ -578,17 +595,23 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         setThinkingEnabled(!_uiState.value.thinkingEnabled)
     }
 
-    fun setPlanOnlyMode(enabled: Boolean) {
+    fun setExecutionMode(mode: AgentExecutionMode) {
         getApplication<Application>()
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(PREF_PLAN_ONLY_MODE, enabled)
+            .putString(PREF_EXECUTION_MODE, mode.name)
+            .remove(PREF_PLAN_ONLY_MODE)
             .apply()
-        _uiState.update { it.copy(planOnlyMode = enabled) }
+        _uiState.update { it.copy(executionMode = mode) }
     }
 
-    fun togglePlanOnlyMode() {
-        setPlanOnlyMode(!_uiState.value.planOnlyMode)
+    fun toggleExecutionMode() {
+        val nextMode = if (_uiState.value.executionMode == AgentExecutionMode.PLAN) {
+            AgentExecutionMode.BUILD
+        } else {
+            AgentExecutionMode.PLAN
+        }
+        setExecutionMode(nextMode)
     }
 
     // ==================== Скиллы (Skills / SKILL.md) ====================
@@ -1494,15 +1517,27 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val assistantMessage = ChatMessage(role = MessageRole.ASSISTANT, text = "", isStreaming = true)
         val assistantId = assistantMessage.id
         val chatIdSnapshot = snapshot.currentChatId
-        val toolLoopOn = snapshot.deepSeekToolLoopEnabled
+        val toolLoopOn = snapshot.deepSeekToolLoopEnabled &&
+            snapshot.executionMode == AgentExecutionMode.BUILD
         val enabledTools = snapshot.deepSeekEnabledTools
         val systemPrefix = buildDeepSeekSystemPrefix(
             skillsEnabled = snapshot.deepSeekSkillsEnabled,
             skills = snapshot.skills,
             userPrompt = prompt,
             termuxStatus = snapshot.termuxStatus,
-            searchEngine = snapshot.browserSearchEngine
+            searchEngine = snapshot.browserSearchEngine,
+            executionMode = snapshot.executionMode
         )
+        // The ordinary WebView path has no system-message channel. In PLAN,
+        // prepend the plan-only prefix so the remote model receives the same
+        // instruction without enabling the tool loop.
+        val exchangePrompt = if (snapshot.executionMode == AgentExecutionMode.PLAN &&
+            systemPrefix.isNotBlank()
+        ) {
+            systemPrefix.trimEnd() + "\n\n" + prompt
+        } else {
+            prompt
+        }
 
         _uiState.update {
             it.copy(
@@ -1582,9 +1617,14 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                     controller.runToolLoop(
                         web = web,
                         userPrompt = prompt,
-                        policy = DeepSeekWebController.ToolPolicy(enabledTools = enabledTools),
+                        policy = DeepSeekWebController.ToolPolicy(
+                            enabledTools = enabledTools,
+                            executionMode = snapshot.executionMode
+                        ),
                         systemPrefix = systemPrefix,
-                        isCancelled = { isRemoteCancelled },
+                        isCancelled = {
+                            isRemoteCancelled || _uiState.value.executionMode == AgentExecutionMode.PLAN
+                        },
                         onStatus = { s -> _uiState.update { it.copy(activeToolStatus = s) } },
                         onPartial = { p -> patchAssistant(p, true) }
                     )
@@ -1609,12 +1649,12 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             // Запоминаем текст последнего ответа ДО отправки: иначе старый ответ
             // с прошлого запроса принимался за новый, и чат «висел» в ожидании.
             val baseline = runCatching { controller.readLastAnswer(web) }.getOrNull()
-            val sendReport = controller.sendMessageChecked(web, prompt)
+            val sendReport = controller.sendMessageChecked(web, exchangePrompt)
             if (!sendReport.ok) {
                 fail(sendReport.reason.ifBlank { "Не удалось отправить сообщение в веб-чат DeepSeek" })
                 return@launch
             }
-            val answer = controller.waitForAnswer(web, baseline, onProgress = { p -> patchAssistant(p, true) }, sentPrompt = prompt)
+            val answer = controller.waitForAnswer(web, baseline, onProgress = { p -> patchAssistant(p, true) }, sentPrompt = exchangePrompt)
             val text = answer?.trim().orEmpty()
             if (text.isEmpty()) {
                 fail("Не удалось прочитать ответ DeepSeek за отведённое время. Ответ мог прийти — откройте веб-чат кнопкой «🌐» и проверьте.")
@@ -1729,8 +1769,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val activeTopP = stateSnapshot.topP
         val baseSysPrompt = stateSnapshot.systemPrompt.trim()
         val agentEnabled = stateSnapshot.agentModeEnabled
-        val activePlanOnlyMode = stateSnapshot.planOnlyMode
-        val activeExecutionMode = if (activePlanOnlyMode) AgentExecutionMode.PLAN else AgentExecutionMode.BUILD
+        val activeExecutionMode = stateSnapshot.executionMode
         val activeConfirmMode = stateSnapshot.agentConfirmationMode
         val activeThinkingEnabled = stateSnapshot.thinkingEnabled
         val activeSkillsSnapshot = stateSnapshot.skills
@@ -1821,7 +1860,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val initialTodos = if (agentEnabled) dbHelper.getTodos(currentChatId) else emptyList()
-            val agentPrompt = if (agentEnabled) {
+            // PLAN gets only the explicit planning directive below; never add the
+            // BUILD tool schema or its tool-calling instructions to the prompt.
+            val agentPrompt = if (agentEnabled && activeExecutionMode == AgentExecutionMode.BUILD) {
                 val tStatus = TermuxBridge.checkStatus(getApplication())
                 if (isActiveEpoch()) {
                     _uiState.update { it.copy(termuxStatus = tStatus) }
@@ -1829,7 +1870,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 AgentTools.buildAgentSystemPrompt(
                     termuxStatus = tStatus,
                     searchEngine = stateSnapshot.browserSearchEngine,
-                    todos = initialTodos
+                    todos = initialTodos,
+                    executionMode = activeExecutionMode
                 )
             } else {
                 ""
@@ -1854,7 +1896,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 telemetryContext,
                 agentPrompt,
                 mcpPrompt,
-                if (activeExecutionMode == AgentExecutionMode.PLAN) "РЕЖИМ ПЛАНА (READ-ONLY): ничего не изменяй и не выполняй действия. Не вызывай инструменты и не открывай/редактируй файлы или сайты. Только проанализируй задачу и выдай пошаговый план, риски и ожидаемые результаты. Выполнение возможно только после явного переключения пользователя в режим Direct." else "РЕЖИМ BUILD: пользователь разрешил выполнять действия согласно настройкам агента и запрашивать предусмотренные подтверждения.",
+                if (activeExecutionMode == AgentExecutionMode.PLAN) "РЕЖИМ ПЛАНА (READ-ONLY): ничего не изменяй и не выполняй действия. Не вызывай инструменты и не открывай/редактируй файлы или сайты. Только проанализируй задачу и выдай пошаговый план, риски и ожидаемые результаты. Выполнение возможно только после явного переключения пользователя в режим BUILD." else "РЕЖИМ BUILD: пользователь разрешил выполнять действия согласно настройкам агента и запрашивать предусмотренные подтверждения.",
                 thinkingDirective
             )
                 .filter { it.isNotBlank() }
@@ -1914,7 +1956,6 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             val config = AgentEngineConfig(
                 maxSteps = maxSteps,
                 agentEnabled = agentEnabled,
-                planOnlyMode = activePlanOnlyMode,
                 executionMode = activeExecutionMode,
                 supportsNativeToolCalls = cap.supportsNativeToolCalls,
                 supportsLengthContinuation = cap.supportsLengthContinuation,
@@ -2094,6 +2135,16 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         defaultTimeoutMs: Long,
         delegateHandler: (suspend (AgentToolCall) -> AgentToolResult)? = null
     ): AgentToolResult {
+        // Defense in depth at the actual execution boundary. The engine already
+        // gates PLAN, and this also covers a mode change during an active run.
+        if (_uiState.value.executionMode == AgentExecutionMode.PLAN) {
+            return AgentToolResult(
+                tool = call.tool,
+                ok = false,
+                summary = "PLAN: инструмент не выполнен",
+                output = "Режим PLAN запрещает вызовы инструментов; переключитесь в BUILD для выполнения."
+            )
+        }
         // Termux уже имеет собственный timeout_sec; не обрезаем его раньше
         // запрошенного моделью времени, а внешний guard ставим с небольшим запасом.
         val timeoutMs = when {
@@ -2168,7 +2219,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 contextPreview = call.args.optString("context"),
                 skills = skills,
                 chatId = chatId,
-                isCancelled = isCancelled
+                isCancelled = {
+                    isCancelled() || _uiState.value.executionMode == AgentExecutionMode.PLAN
+                }
             )
         }
 
