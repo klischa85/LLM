@@ -30,7 +30,9 @@ interface AgentToolExecutor {
     suspend fun executeBatch(
         calls: List<AgentToolCall>,
         reasoningText: String,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        modelStep: Int = 0,
+        tokens: Int? = null
     ): AgentToolBatchResult
 }
 
@@ -278,6 +280,9 @@ object AgentEngine {
         for (step in 1..config.maxSteps) {
             if (compactHistoryIfNeeded()) break
 
+            // Compaction has its own model calls; only tokens from this model turn
+            // are attributed to the tool calls produced by that turn.
+            val tokensBeforeModelStep = totalTokens
             val stepBuilder = StringBuilder()
             val priorContinuationPrefix = if (accumulatedAnswerParts.isNotEmpty()) {
                 accumulatedAnswerParts.toString() + "\n"
@@ -291,6 +296,7 @@ object AgentEngine {
                 builder = stepBuilder,
                 priorContinuationPrefix = priorContinuationPrefix
             )
+            val modelStepTokens = (totalTokens - tokensBeforeModelStep).coerceAtLeast(0)
 
             if (isCancelled()) break
 
@@ -340,14 +346,18 @@ object AgentEngine {
                                 toolExecutor.executeBatch(
                                     calls = toolCalls,
                                     reasoningText = stepReasoning,
-                                    isCancelled = isCancelled
+                                    isCancelled = isCancelled,
+                                    modelStep = step,
+                                    tokens = modelStepTokens
                                 )
                             }
                         } else {
                             toolExecutor.executeBatch(
                                 calls = toolCalls,
                                 reasoningText = stepReasoning,
-                                isCancelled = isCancelled
+                                isCancelled = isCancelled,
+                                modelStep = step,
+                                tokens = modelStepTokens
                             )
                         }
                     } catch (e: TimeoutCancellationException) {

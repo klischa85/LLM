@@ -72,7 +72,7 @@ fun AgentStepsSection(
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
-                        text = "🛠️ Действия агента (${steps.size})",
+                        text = "🧾 Трейс агента (${steps.size})",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -156,6 +156,9 @@ private fun AgentStepItemCard(
         step.durationMs < 1000L -> "${step.durationMs} мс"
         else -> String.format(Locale.US, "%.1f с", step.durationMs / 1000f)
     }
+    val stepNumber = if (step.modelStep > 0) step.modelStep else step.index
+    val tokensLabel = step.tokens?.toString() ?: "—"
+    val durationText = durationLabel ?: "—"
 
     Surface(
         shape = RoundedCornerShape(8.dp),
@@ -208,14 +211,6 @@ private fun AgentStepItemCard(
                     modifier = Modifier.weight(1f)
                 )
 
-                if (durationLabel != null) {
-                    Text(
-                        text = durationLabel,
-                        fontSize = 9.5.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
-                    )
-                }
-
                 if (hasDetails) {
                     Icon(
                         imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
@@ -224,6 +219,29 @@ private fun AgentStepItemCard(
                         modifier = Modifier.size(16.dp)
                     )
                 }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 3.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Шаг: $stepNumber",
+                    fontSize = 9.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "Токены модели: $tokensLabel",
+                    fontSize = 9.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "Время: $durationText",
+                    fontSize = 9.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
             AnimatedVisibility(visible = expanded && hasDetails) {
@@ -257,7 +275,7 @@ private fun AgentStepItemCard(
 
                     if (step.argsPreview.isNotBlank()) {
                         Text(
-                            text = "Параметры:",
+                            text = "Аргументы:",
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 10.sp
@@ -344,7 +362,7 @@ private fun AgentStepItemCard(
     }
 }
 
-/** Существующий agent-steps UI вынесен в отдельный файл без новой observability-панели Stage 8. */
+/** Панель трейса: существующий agent-steps UI с метриками модельного шага. */
 @Composable
 fun TraceSheet(
     messageId: String,

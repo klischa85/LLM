@@ -1947,7 +1947,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 override suspend fun executeBatch(
                     calls: List<AgentToolCall>,
                     reasoningText: String,
-                    isCancelled: () -> Boolean
+                    isCancelled: () -> Boolean,
+                    modelStep: Int,
+                    tokens: Int?
                 ): AgentToolBatchResult {
                     return executeAgentToolCalls(
                         session = session,
@@ -1957,7 +1959,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         assistantMsgId = assistantMsgId,
                         reasoningText = reasoningText,
                         isCancelled = isCancelled,
-                        toolTimeoutMs = config.toolTimeoutMs
+                        toolTimeoutMs = config.toolTimeoutMs,
+                        modelStep = modelStep,
+                        tokens = tokens
                     )
                 }
             }
@@ -2109,7 +2113,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         assistantMsgId: String,
         reasoningText: String,
         isCancelled: () -> Boolean,
-        toolTimeoutMs: Long
+        toolTimeoutMs: Long,
+        modelStep: Int,
+        tokens: Int?
     ): AgentToolBatchResult {
         val observations = StringBuilder()
         val capturedImages = mutableListOf<String>()
@@ -2180,7 +2186,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                                     argsPreview = argsDisplay,
                                     output = "Операция отклонена пользователем.",
                                     durationMs = 0L,
-                                    reasoning = reasoningText
+                                    reasoning = reasoningText,
+                                    tokens = tokens,
+                                    modelStep = modelStep
                                 )
                             )
                             session.addToolResult(
@@ -2230,7 +2238,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         argsPreview = argsDisplay,
                         output = res.output.take(4000),
                         durationMs = elapsedMs,
-                        reasoning = reasoningText
+                        reasoning = reasoningText,
+                        tokens = tokens,
+                        modelStep = modelStep
                     )
                 )
                 updateAssistantStepsPreview(assistantMsgId, session)
