@@ -47,7 +47,8 @@
 LLM/
 ├── .github/
 │   └── workflows/
-│       └── build-release.yml      # CI/CD: автосборка APK по тегу с номером версии
+│       ├── build-signed.yml       # подписанная CI-сборка рабочей ветки
+│       └── build-release.yml      # сборка APK и GitHub Release по тегу
 ├── android/                       # Полноценный Android-проект на Kotlin
 │   ├── app/
 │   │   ├── build.gradle.kts       # Конфигурация NDK, CMake, Compose
@@ -57,11 +58,19 @@ LLM/
 │   │   │   │   ├── CMakeLists.txt
 │   │   │   │   └── llama_jni.cpp
 │   │   │   └── java/com/klischa/llmnotes/
+│   │   │       ├── agent/         # AgentEngine, session, context, tools, subagents
+│   │   │       ├── llm/           # ModelClient и реализации провайдеров
+│   │   │       ├── api/           # OpenCodeClient и HTTP API провайдеров
+│   │   │       ├── security/      # PermissionGate и политика прав
 │   │   │       ├── LlamaBridge.kt # JNI обертка
 │   │   │       ├── LLMViewModel.kt# Coroutines + StateFlow
 │   │   │       ├── MainActivity.kt# Файловый пикер SAF
-│   │   │       └── ui/
+│   │   │       └── ui/            # ChatScreen и focused Compose-компоненты
 │   │   │           ├── ChatScreen.kt
+│   │   │           ├── ChatList.kt
+│   │   │           ├── MessageBubble.kt
+│   │   │           ├── InputBar.kt
+│   │   │           ├── TraceSheet.kt
 │   │   │           └── Theme.kt
 │   ├── build.gradle.kts
 │   ├── settings.gradle.kts
@@ -239,25 +248,28 @@ adb push models_gguf/qwen2.5-1.5b-q4_k_m.gguf /sdcard/Download/
 В репозитории настроен GitHub Actions workflow: `.github/workflows/build-release.yml`.
 
 ### Как выпустить новую версию:
-1. Закоммитьте изменения в ветку:
+1. Обновите `versionCode` и `versionName` в `android/app/build.gradle.kts`,
+   закоммитьте изменения и запушьте текущую рабочую ветку. Тег создайте только
+   после успешной signed CI-сборки.
+2. Запустите signed CI вручную и дождитесь результата `success`:
    ```bash
-   git add .
-   git commit -m "feat: release v1.0.0"
+   gh workflow run build-signed.yml --ref arena/4a55fab9-llm
    ```
-2. Создайте тег с префиксом `v` (например, `v1.0.0`):
+3. Создайте тег с префиксом `v` и опубликуйте его:
    ```bash
-   git tag v1.0.0
+   git tag vX.Y.Z
+   git push origin refs/tags/vX.Y.Z
    ```
-3. Опубликуйте тег на GitHub:
-   ```bash
-   git push origin v1.0.0
-   ```
-4. GitHub Actions автоматически:
-   - Настроит JDK 17, Android SDK, Android NDK 26.1 и CMake.
-   - Соберет проект через Gradle (`./gradlew assembleRelease`).
-   - Скомпилирует нативный C++ модуль `llama-android` под `arm64-v8a`.
-   - Создаст **GitHub Release** с названием `Release v1.0.0`.
-   - Прикрепит готовый файл APK (`app-release.apk`) и его контрольную сумму `SHA-256`.
+4. `.github/workflows/build-release.yml` автоматически:
+   - настроит JDK 17, Android SDK, NDK 26.1 и CMake;
+   - соберет APK через `gradle :app:assembleRelease` с постоянным release keystore;
+   - проверит сертификат через `apksigner` и запретит debug-подпись;
+   - соберет нативный C++ код под `arm64-v8a`;
+   - создаст **GitHub Release** `Release vX.Y.Z` с файлами
+     `LLMNotes-vX.Y.Z.apk` и `LLMNotes-vX.Y.Z.apk.sha256`.
+
+Тег `v2.0.0` уже опубликован. Для текущего функционального изменения используется
+`v2.1.0` (`versionCode = 51`).
 
 ---
 

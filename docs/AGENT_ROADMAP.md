@@ -1,25 +1,36 @@
-# План развития агента
+# План и журнал развития агента
 
-Документ фиксирует план рефакторинга: превратить приложение из чата с инструментами
-в полноценный агент в духе OpenCode.
+Документ описывает текущую архитектуру приложения и сохраняет исторический журнал
+рефакторинга чата с инструментами в полноценного агента.
 
-**Статус:** Этапы 6–8 выполнены в ветке `arena/4a55fab9-llm`. Stage 9 follow-up
-`aea7f26` завершает formal PLAN/BUILD modes и isolation policy для субагентов;
-signed CI зелёный (run 51747775737). Структурный перенос UI Этапа 7 и панель
-трейса Этапа 8 сохранены. Device runtime test не выполнялся.
+**Текущее состояние:** этапы 0–10 выполнены. Релиз `v2.0.0` опубликован;
+релизная версия `v2.1.0` (`versionCode = 51`) добавляет контекстно-зависимый
+лимит шагов агента. Код `c216cba` прошёл signed CI (run `51761669839`);
+перед публикацией тега выполняются финальная signed CI и release-сборка.
+Device runtime test не выполнялся.
 
-## 1. Главный вывод
+## 1. Текущая архитектура
 
-Менять нужно не инструменты (их уже 21 и они хороши), а три слоя:
+- `agent/AgentEngine.kt` — единый цикл Plan → Act → Observe; `LLMViewModel`
+  отвечает за UI, подтверждения и интеграцию инструментов.
+- `agent/AgentSession.kt` и SQLite — состояние сессии, история, todo и шаги.
+- `llm/ModelClient.kt` + `ModelClientFactory.kt` — единый транспорт для облачных
+  и локальных клиентов; `DeepSeekWebClient` намеренно не создан, поскольку
+  веб-чат использует отдельный WebView loop.
+- `ToolRegistry.kt`, native `tool_calls` и `TextToolProtocol.kt` — описания
+  инструментов, JSON Schema и текстовый fallback.
+- `ContextBuilder.kt`, `Compactor.kt` и `AgentStepLimit.kt` — бюджет контекста,
+  компакция и лимит шагов на основе метаданных провайдера.
+- `PermissionGate.kt`, PLAN/BUILD и `SubagentRunner.kt` — права, подтверждения
+  и изолированные read-only subagent-сессии.
+- `ui/ChatScreen.kt` разбит на focused-компоненты; `TraceSheet` и `TodoSheet`
+  показывают шаги агента и персистентные задачи.
 
-1. **оркестрация** — сейчас живёт внутри `LLMViewModel.sendMessage`;
-2. **протокол вызова инструментов** — сейчас это текст XML в системном промпте;
-3. **состояние сессии** — сейчас это плоский список сообщений в SQLite.
+## 2. Исторические корневые причины (до рефакторинга)
 
-Всё остальное (контекст, права, наблюдаемость, UI) — следствие. Локальные GGUF-модели
-выносим за фичефлаг и считаем просто ещё одним `ModelClient`.
-
-## 2. Корневые причины (почему это ещё не агент)
+Таблица ниже сохранена как контекст исходного состояния. Она не описывает
+текущий код: orchestration, session state, context budget, права, trace и UI
+уже вынесены в отдельные компоненты.
 
 | № | Проблема | Где | Чем плохо |
 |---|---|---|---|
@@ -33,28 +44,36 @@ signed CI зелёный (run 51747775737). Структурный перено�
 | 8 | UI-монолит | `ui/ChatScreen.kt` (~2983 строки) | каждая правка интерфейса — чтение тысяч строк |
 | 9 | Нет стоп-условий | цикл | модель может 20 раз долбить один инструмент |
 
-## 3. Целевая архитектура
+## 3. Текущая архитектура
 
 ```
-ui/            тонкие экраны: рендер + интенты, никакой логики
+ui/                 ChatScreen + focused Compose-компоненты
 agent/
-  AgentEngine.kt      единый цикл: Plan -> Act -> Observe
-  AgentSession.kt     состояние: сообщения, todo, шаги, usage
-  ContextBuilder.kt   сборка промпта + бюджет токенов
-  Compactor.kt        суммаризация старой истории
-  ToolRegistry.kt     реестр инструментов (имя, схема, риск)
-  AgentTrace.kt       пошаговый лог
+  AgentEngine.kt    единый цикл: Plan -> Act -> Observe
+  AgentSession.kt   сообщения, todo, шаги и usage
+  AgentModes.kt     PLAN / BUILD
+  ContextBuilder.kt оценка контекста и бюджет токенов
+  Compactor.kt      суммаризация старой истории
+  AgentStepLimit.kt контекстно-зависимый лимит шагов
+  ToolRegistry.kt   имена, JSON Schema и классы риска инструментов
+  TextToolProtocol.kt строгий текстовый protocol для WebView
+  SubagentRunner.kt изолированный read-only subagent
 llm/
-  ModelClient.kt      interface { stream(messages, tools) }
-  OpenAiCompatibleClient / DeepSeekWebClient / LocalLlamaClient
-
-tools/
-  FileTools / TermuxTools / BrowserTools / DeviceTools / McpTools / SkillTool
+  ModelClient.kt    общий transport interface
+  ModelClientFactory.kt выбор client и readiness
+  OpenAiCompatibleClient.kt облачные OpenAI-совместимые провайдеры
+  LocalLlamaClient.kt локальный GGUF за feature flag
+api/
+  OpenCodeClient.kt HTTP /models, streaming и provider metadata
 security/
-  PermissionGate.kt   классы риска + подтверждения
+  PermissionGate.kt классы риска и подтверждения
 ```
 
 ## 4. Этапы
+
+Этапы 0–9 выполнены; формулировки ниже сохранены как исходный план.
+**Этап 10 — контекстно-зависимый лимит шагов** выполнен после релиза `v2.0.0`
+и включается в релизную версию `v2.1.0`.
 
 **Этап 0 — вынести цикл, не меняя поведения.** Вытащить оркестрацию из `LLMViewModel`
 в `agent/AgentEngine.kt` и `agent/AgentSession.kt`, убрать дублирование облачного и
@@ -88,10 +107,23 @@ _Критерий: APK собирается в CI, чат работает ка�
 
 **Этап 9 — режимы plan/build и субагенты.** MCP и скиллы ложатся сюда без переделок.
 
-## 5. Риски
+**Этап 10 — контекстно-зависимый лимит шагов.** Провайдер `/models` передаёт
+контекст выбранной модели; `AgentStepLimit` рассчитывает доступный бюджет после
+резерва под ответ и ограничивает основной агентный цикл диапазоном 3–20 шагов.
+Отдельные лимиты subagent и DeepSeek WebView не меняются.
 
-- один этап = один коммит в рабочую ветку + зелёный workflow. Никаких «пять этапов одним коммитом».
-- **Нативные tools зависят от провайдера**: если OpenAI-совместимый шлюз не отдаёт `tool_calls`, текстовый протокол остаётся резервным путём и должен работать не хуже.
+## 5. Риски и ограничения
+
+- **Метаданные контекста зависят от провайдера.** Если `/models` не возвращает
+  контекст, используется conservative fallback `32768/8192`; каталог можно
+  обновить кнопкой обновления моделей.
+- **Нативные tools зависят от провайдера**: если OpenAI-совместимый шлюз не
+  отдаёт `tool_calls`, текстовый протокол остаётся резервным путём.
+- Signed CI подтверждает компиляцию, сборку APK и подпись, но не заменяет
+  device runtime test. План/Build, права и subagent isolation требуют отдельной
+  проверки на устройстве.
+- Process rule для дальнейших этапов: один этап = один коммит в рабочую ветку
+  и зелёный workflow.
 
 ## 6. Журнал выполнения
 
@@ -335,3 +367,19 @@ _Критерий: APK собирается в CI, чат работает ка�
   signed `build-signed` (workflow_dispatch) зелёный, run `51747775737`, job
   `159973408539` (3m41s), APK certificate и artifact steps успешно. Device
   runtime test не выполнялся; локальной Android toolchain в песочнице нет.
+
+
+### Этап 10 — контекстно-зависимый лимит шагов (`587212a`, `c216cba`)
+
+- `OpenCodeClient` сохраняет context metadata из `/models` (включая
+  `context_length`, `context_window` и `limit.context`) и загружает каталог
+  в фоновом потоке перед агентным запуском.
+- `OpenAiCompatibleClient` передаёт контекст и reserved output в capabilities;
+  `AgentStepLimit` использует доступный бюджет с шагом 1024 токена и clamp 3–20.
+  При отсутствии метаданных применяется fallback `32768/8192`.
+- `LLMViewModel` передаёт динамический `maxSteps` в `AgentEngineConfig`;
+  обычный чат по-прежнему получает один шаг. Лимиты subagent и DeepSeek WebView
+  не изменены.
+- Проверка: `git diff --check`; signed CI для `c216cba` — run `51761669839`,
+  job `160018104228`. Финальная release-сборка `v2.1.0` выполняется по тегу.
+  Device runtime test не выполнялся.
