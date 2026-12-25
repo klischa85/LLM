@@ -660,6 +660,8 @@ ${todoRule}- После получения <tool_result> проанализир�
             val toolName = call.args.optString("tool")
             return !McpManager.isReadOnly(serverId, toolName)
         }
+        // Delegation can start a separate model run; always ask before spending resources.
+        if (call.tool == "delegate_task") return true
         if (mode == AgentConfirmationMode.AUTO) return false
 
         // todo_write меняет только служебное состояние чата, а не пользовательские файлы.
@@ -859,6 +861,14 @@ ${todoRule}- После получения <tool_result> проанализир�
                     isHighRisk = true
                 )
             }
+            "delegate_task" -> PendingToolApproval(
+                call = call,
+                title = "Делегирование субагенту",
+                riskLabel = "🧩 Отдельный model run с read-only инструментами",
+                targetDisplay = call.args.optString("task").take(180),
+                detailPreview = call.args.optString("context").take(1200),
+                isHighRisk = true
+            )
             else -> PendingToolApproval(
                 call = call,
                 title = "Действие агента: ${call.tool}",
@@ -897,9 +907,20 @@ ${todoRule}- После получения <tool_result> проанализир�
     /**
      * Выполняет один инструмент агента и возвращает структурированный результат.
      */
-    suspend fun execute(context: Context, call: AgentToolCall, chatId: String = ""): AgentToolResult {
+    suspend fun execute(
+        context: Context,
+        call: AgentToolCall,
+        chatId: String = "",
+        delegateHandler: (suspend (AgentToolCall) -> AgentToolResult)? = null
+    ): AgentToolResult {
         return try {
             when (call.tool) {
+                "delegate_task" -> delegateHandler?.invoke(call) ?: AgentToolResult(
+                    tool = "delegate_task",
+                    ok = false,
+                    summary = "Делегирование недоступно без оркестратора",
+                    output = "Запустите delegate_task через LLMViewModel с настройками субагента."
+                )
                 "todo_write" -> execTodoWrite(context, call.args, chatId)
                 "list_dir" -> execListDir(call.args)
                 "read_file" -> execReadFile(context, call.args)
@@ -925,7 +946,7 @@ ${todoRule}- После получения <tool_result> проанализир�
                     tool = call.tool,
                     ok = false,
                     summary = "Неизвестный инструмент '${call.tool}'",
-                    output = "Ошибка: инструмент '${call.tool}' не существует. Доступные: list_dir, read_file, search_files, file_info, mkdir, write_file, edit_file, move_file, delete_file, run_termux, todo_write, browser_search, browser_open, browser_read, browser_click, browser_type, browser_scroll, browser_back, browser_screenshot, browser_eval_js, mcp_call."
+                    output = "Ошибка: инструмент '${call.tool}' не существует. Доступные: list_dir, read_file, search_files, file_info, delegate_task, mkdir, write_file, edit_file, move_file, delete_file, run_termux, todo_write, browser_search, browser_open, browser_read, browser_click, browser_type, browser_scroll, browser_back, browser_screenshot, browser_eval_js, mcp_call."
                 )
             }
         } catch (e: CancellationException) {

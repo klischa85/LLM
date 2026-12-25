@@ -153,6 +153,24 @@ object ToolRegistry {
             }
         ),
         ToolDefinition(
+            name = "delegate_task",
+            description = "Запустить изолированного субагента для специализированной read-only работы. Требует подтверждения; субагент не может изменять файлы, todo, браузер или Termux.",
+            parameters = schema(
+                mapOf(
+                    "task" to str("Подробное задание для субагента"),
+                    "skill_id" to str("Необязательный ID или slug активного skill для специализации"),
+                    "context" to str("Необязательный контекст родительского агента")
+                ),
+                required = listOf("task")
+            ),
+            required = listOf("task"),
+            risk = ToolRisk.UNKNOWN,
+            exampleArgs = JSONObject().apply {
+                put("task", "Проанализируй указанный файл и верни краткий отчёт")
+                put("skill_id", "builtin_doc_analyst")
+            }
+        ),
+        ToolDefinition(
             name = "mkdir",
             description = "Создать папку (включая вложенные).",
             parameters = schema(mapOf("path" to str("Путь новой папки")), required = listOf("path")),

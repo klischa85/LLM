@@ -91,8 +91,15 @@ data class AgentEngineConfig(
     /** Остановить batch до выполнения вызова, если он повторяется подряд столько раз. */
     val maxConsecutiveIdenticalCalls: Int = 3,
     /** Таймаут фактического выполнения инструмента; ожидание одобрения не включено. */
-    val toolTimeoutMs: Long = 30_000L
-)
+    val toolTimeoutMs: Long = 30_000L,
+    /** Formal PLAN/BUILD mode; null preserves the legacy planOnlyMode flag. */
+    val executionMode: AgentExecutionMode? = null,
+    /** Optional allowlist used by restricted subagent sessions. Null means all registry tools. */
+    val allowedToolNames: Set<String>? = null
+) {
+    val effectiveExecutionMode: AgentExecutionMode
+        get() = executionMode ?: if (planOnlyMode) AgentExecutionMode.PLAN else AgentExecutionMode.BUILD
+}
 
 /** Итог запуска движка. Сохранение в БД и виджет — ответственность вызывающего. */
 data class AgentRunResult(
@@ -128,10 +135,12 @@ object AgentEngine {
         session.initHistory(initialHistory)
         // Нативные tools — только клиентам, которые их поддерживают; остальные
         // (локальная модель, Anthropic) работают по текстовому протоколу.
-        val tools: List<ToolDefinition> = if (config.agentEnabled && !config.planOnlyMode &&
+        val tools: List<ToolDefinition> = if (config.agentEnabled &&
+            config.effectiveExecutionMode == AgentExecutionMode.BUILD &&
             config.supportsNativeToolCalls
         ) {
-            ToolRegistry.all
+            val allowedToolNames = config.allowedToolNames
+            ToolRegistry.all.filter { allowedToolNames == null || it.name in allowedToolNames }
         } else {
             emptyList()
         }
@@ -313,7 +322,9 @@ object AgentEngine {
                 break
             }
 
-            val extraction = if (config.agentEnabled && !config.planOnlyMode && !isCancelled()) {
+            val extraction = if (config.agentEnabled &&
+                config.effectiveExecutionMode == AgentExecutionMode.BUILD && !isCancelled()
+            ) {
                 AgentTools.extractToolCallsDetailed(stepRaw)
             } else {
                 com.klischa.llmnotes.ToolCallExtraction(emptyList())

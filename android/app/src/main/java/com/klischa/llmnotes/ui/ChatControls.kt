@@ -159,7 +159,7 @@ fun QuickControlsBar(
             onClick = onTogglePlanOnly,
             label = {
                 Text(
-                    text = if (uiState.planOnlyMode) "📝 План: только чтение" else "⚡ Direct: выполнять",
+                    text = if (uiState.planOnlyMode) "📝 Plan: только чтение" else "⚡ Build: выполнять",
                     fontSize = 11.sp
                 )
             }

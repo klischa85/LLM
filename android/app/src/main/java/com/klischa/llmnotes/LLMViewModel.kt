@@ -12,10 +12,12 @@ import androidx.lifecycle.viewModelScope
 import com.klischa.llmnotes.agent.AgentEngine
 import com.klischa.llmnotes.agent.AgentEngineConfig
 import com.klischa.llmnotes.agent.AgentEventSink
+import com.klischa.llmnotes.agent.AgentExecutionMode
 import com.klischa.llmnotes.agent.AgentSession
 import com.klischa.llmnotes.agent.AgentStopReason
 import com.klischa.llmnotes.agent.AgentToolBatchResult
 import com.klischa.llmnotes.agent.AgentToolExecutor
+import com.klischa.llmnotes.agent.SubagentRunner
 import com.klischa.llmnotes.api.ApiChatMessage
 import com.klischa.llmnotes.api.LLMProviderType
 import com.klischa.llmnotes.api.OpenCodeClient
@@ -1728,6 +1730,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val baseSysPrompt = stateSnapshot.systemPrompt.trim()
         val agentEnabled = stateSnapshot.agentModeEnabled
         val activePlanOnlyMode = stateSnapshot.planOnlyMode
+        val activeExecutionMode = if (activePlanOnlyMode) AgentExecutionMode.PLAN else AgentExecutionMode.BUILD
         val activeConfirmMode = stateSnapshot.agentConfirmationMode
         val activeThinkingEnabled = stateSnapshot.thinkingEnabled
         val activeSkillsSnapshot = stateSnapshot.skills
@@ -1833,7 +1836,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             // Use saved discovery results only: don't block every chat turn on network/Termux MCP handshakes.
-            val availableMcpTools = if (agentEnabled && !activePlanOnlyMode) {
+            val availableMcpTools = if (agentEnabled && activeExecutionMode == AgentExecutionMode.BUILD) {
                 McpManager.getCachedTools(getApplication())
             } else emptyList()
 
@@ -1851,7 +1854,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 telemetryContext,
                 agentPrompt,
                 mcpPrompt,
-                if (activePlanOnlyMode) "РЕЖИМ ПЛАНА (READ-ONLY): ничего не изменяй и не выполняй действия. Не вызывай инструменты и не открывай/редактируй файлы или сайты. Только проанализируй задачу и выдай пошаговый план, риски и ожидаемые результаты. Выполнение возможно только после явного переключения пользователя в режим Direct." else "РЕЖИМ DIRECT: пользователь разрешил выполнять действия согласно настройкам агента и запрашивать предусмотренные подтверждения.",
+                if (activeExecutionMode == AgentExecutionMode.PLAN) "РЕЖИМ ПЛАНА (READ-ONLY): ничего не изменяй и не выполняй действия. Не вызывай инструменты и не открывай/редактируй файлы или сайты. Только проанализируй задачу и выдай пошаговый план, риски и ожидаемые результаты. Выполнение возможно только после явного переключения пользователя в режим Direct." else "РЕЖИМ BUILD: пользователь разрешил выполнять действия согласно настройкам агента и запрашивать предусмотренные подтверждения.",
                 thinkingDirective
             )
                 .filter { it.isNotBlank() }
@@ -1912,6 +1915,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 maxSteps = maxSteps,
                 agentEnabled = agentEnabled,
                 planOnlyMode = activePlanOnlyMode,
+                executionMode = activeExecutionMode,
                 supportsNativeToolCalls = cap.supportsNativeToolCalls,
                 supportsLengthContinuation = cap.supportsLengthContinuation,
                 summarizeOnStepLimit = cap.summarizeOnStepLimit,
@@ -1972,6 +1976,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                     return executeAgentToolCalls(
                         session = session,
                         chatId = currentChatId,
+                        modelClient = modelClient,
+                        skills = activeSkillsSnapshot,
                         calls = calls,
                         confirmMode = activeConfirmMode,
                         assistantMsgId = assistantMsgId,
@@ -2085,24 +2091,37 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun executeToolWithTimeout(
         call: AgentToolCall,
         chatId: String,
-        defaultTimeoutMs: Long
+        defaultTimeoutMs: Long,
+        delegateHandler: (suspend (AgentToolCall) -> AgentToolResult)? = null
     ): AgentToolResult {
         // Termux уже имеет собственный timeout_sec; не обрезаем его раньше
         // запрошенного моделью времени, а внешний guard ставим с небольшим запасом.
-        val timeoutMs = if (call.tool == "run_termux" && defaultTimeoutMs > 0) {
-            val termuxTimeoutMs = call.args.optInt("timeout_sec", 35).coerceIn(5, 180) * 1_000L
-            maxOf(defaultTimeoutMs, termuxTimeoutMs + 5_000L)
-        } else {
-            defaultTimeoutMs
+        val timeoutMs = when {
+            call.tool == "delegate_task" -> maxOf(defaultTimeoutMs, 60_000L)
+            call.tool == "run_termux" && defaultTimeoutMs > 0 -> {
+                val termuxTimeoutMs = call.args.optInt("timeout_sec", 35).coerceIn(5, 180) * 1_000L
+                maxOf(defaultTimeoutMs, termuxTimeoutMs + 5_000L)
+            }
+            else -> defaultTimeoutMs
         }
 
         val executed = try {
             if (timeoutMs > 0) {
                 withTimeoutOrNull(timeoutMs) {
-                    AgentTools.execute(getApplication(), call, chatId = chatId)
+                    AgentTools.execute(
+                        getApplication(),
+                        call,
+                        chatId = chatId,
+                        delegateHandler = delegateHandler
+                    )
                 }
             } else {
-                AgentTools.execute(getApplication(), call, chatId = chatId)
+                AgentTools.execute(
+                    getApplication(),
+                    call,
+                    chatId = chatId,
+                    delegateHandler = delegateHandler
+                )
             }
         } catch (e: CancellationException) {
             throw e
@@ -2127,6 +2146,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun executeAgentToolCalls(
         session: AgentSession,
         chatId: String,
+        modelClient: ModelClient,
+        skills: List<AgentSkill>,
         calls: List<AgentToolCall>,
         confirmMode: AgentConfirmationMode,
         assistantMsgId: String,
@@ -2138,6 +2159,18 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     ): AgentToolBatchResult {
         val observations = StringBuilder()
         val capturedImages = mutableListOf<String>()
+        val delegateHandler: suspend (AgentToolCall) -> AgentToolResult = { call ->
+            SubagentRunner.run(
+                context = getApplication(),
+                modelClient = modelClient,
+                task = call.args.optString("task"),
+                skillId = call.args.optString("skill_id"),
+                contextPreview = call.args.optString("context"),
+                skills = skills,
+                chatId = chatId,
+                isCancelled = isCancelled
+            )
+        }
 
         try {
             for (call in calls) {
@@ -2236,7 +2269,12 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 val t0 = System.currentTimeMillis()
-                val res = executeToolWithTimeout(call, chatId, toolTimeoutMs)
+                val res = executeToolWithTimeout(
+                    call = call,
+                    chatId = chatId,
+                    defaultTimeoutMs = toolTimeoutMs,
+                    delegateHandler = delegateHandler
+                )
                 val elapsedMs = System.currentTimeMillis() - t0
                 session.addToolResult(res)
                 if (call.tool == "todo_write" && res.ok) {
