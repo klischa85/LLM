@@ -131,12 +131,13 @@ object SubagentRunner {
                 if (result.stopReason != null) append(" Причина остановки: ${result.stopReason}.")
             }
             val outputText = answer + (if (details.isNotBlank()) "\n$details" else "")
+            val tokenPrefix = if (result.tokensAreApproximate) "~" else ""
             AgentToolResult(
                 tool = "delegate_task",
                 ok = !result.cancelled && result.stopReason == null &&
                     deniedActions == 0 && failedActions == 0 && parsedAnswer.isNotBlank(),
                 summary = "Субагент ${selectedSkill?.name ?: "общий"}: $actions действий, " +
-                    "${result.totalTokens} токенов$details",
+                    "$tokenPrefix${result.totalTokens} токенов$details",
                 output = outputText.take(4000)
             )
         } catch (e: CancellationException) {
@@ -226,7 +227,8 @@ object SubagentRunner {
                         durationMs = elapsed,
                         reasoning = reasoningText,
                         tokens = tokens,
-                        modelStep = modelStep
+                        modelStep = modelStep,
+                        tokensAreApproximate = session.tokensAreApproximate
                     )
                 )
                 observations.append(

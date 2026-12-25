@@ -5,6 +5,7 @@ import com.klischa.llmnotes.AgentToolResult
 import com.klischa.llmnotes.AgentTools
 import com.klischa.llmnotes.ThoughtParser
 import com.klischa.llmnotes.api.ApiChatMessage
+import com.klischa.llmnotes.llm.ModelCapabilities
 import com.klischa.llmnotes.llm.ModelClient
 import com.klischa.llmnotes.llm.ModelStreamResult
 import com.klischa.llmnotes.llm.RecoveryPrompts
@@ -119,7 +120,11 @@ data class AgentRunResult(
     val cancelled: Boolean,
     val stopReason: AgentStopReason? = null,
     /** True when this run produced a compacted history that the caller should persist. */
-    val compactionApplied: Boolean = false
+    val compactionApplied: Boolean = false,
+    /** False only when every model call supplied an exact output-token count. */
+    val tokensAreApproximate: Boolean = true,
+    /** Time spent in model requests, excluding tool execution and approval waits. */
+    val generationTimeSeconds: Float = 0.0f
 )
 
 /**
@@ -155,9 +160,10 @@ object AgentEngine {
         } else {
             emptyList()
         }
-        val startTime = System.currentTimeMillis()
-        val generatedTokens = GeneratedTokenCounter()
         var totalTokens = 0
+        var hasApproximateTokenCount = false
+        var generationTimeMillis = 0L
+        var activeModelStartedAt: Long? = null
         var finalStepText = ""
         var accumulatedAnswerParts = StringBuilder()
         var consecutiveRecoveries = 0
@@ -181,22 +187,95 @@ object AgentEngine {
         fun generationCancelled(): Boolean =
             isCancelled() || tokenLimitReached || tokenBudgetExhausted()
 
+        /** Adjusts both run and session totals, including downward reconciliation. */
+        fun adjustTotalTokens(delta: Int) {
+            if (delta == 0) return
+            totalTokens = (totalTokens.toLong() + delta)
+                .coerceIn(0L, Int.MAX_VALUE.toLong())
+                .toInt()
+            session.adjustTokens(delta)
+        }
+
         /**
          * Учитывает принятый текстовый кусок по длине всего сгенерированного текста.
          * Один callback может содержать несколько токенов, поэтому счётчик
          * не увеличивается на 1 за каждый callback.
          */
-        fun accountToken(tokenPiece: String): Boolean {
+        fun accountToken(tokenPiece: String, counter: GeneratedTokenCounter): Boolean {
             if (isCancelled() || tokenLimitReached) return false
             if (tokenBudgetExhausted()) {
                 markTokenLimit()
                 return false
             }
-            val addedTokens = generatedTokens.add(tokenPiece)
-            totalTokens = generatedTokens.value
-            session.addTokens(addedTokens)
+            val addedTokens = counter.add(tokenPiece)
+            adjustTotalTokens(addedTokens)
             if (tokenBudgetExhausted()) markTokenLimit()
             return true
+        }
+
+        /** Reconciles one model call without adding its usage a second time. */
+        fun reconcileCall(
+            result: ModelStreamResult,
+            counter: GeneratedTokenCounter,
+            tokensBeforeCall: Int
+        ) {
+            val exactCount = result.generatedTokenCount
+            if (exactCount == null) hasApproximateTokenCount = true
+            session.setTokensAreApproximate(hasApproximateTokenCount)
+            val callTokens = exactCount?.coerceAtLeast(0) ?: counter.value
+            val targetTotal = (tokensBeforeCall.toLong() + callTokens)
+                .coerceIn(0L, Int.MAX_VALUE.toLong())
+                .toInt()
+            val delta = targetTotal - totalTokens
+            totalTokens = targetTotal
+            session.adjustTokens(delta)
+            counter.reconcile(callTokens, exactCount != null)
+        }
+
+        /**
+         * Wraps every model request, including compaction, so exact usage and
+         * generation-only timing have one implementation and no double counting.
+         */
+        val accountingClient = object : ModelClient {
+            override val id: String
+                get() = modelClient.id
+
+            override val capabilities: ModelCapabilities
+                get() = modelClient.capabilities
+
+            override suspend fun stream(
+                messages: List<ApiChatMessage>,
+                tools: List<ToolDefinition>,
+                onToken: (String) -> Unit,
+                isCancelled: () -> Boolean,
+                maxTokens: Int?
+            ): ModelStreamResult {
+                val counter = GeneratedTokenCounter()
+                val tokensBeforeCall = totalTokens
+                val startedAt = System.currentTimeMillis()
+                activeModelStartedAt = startedAt
+                try {
+                    val result = modelClient.stream(
+                        messages = messages,
+                        tools = tools,
+                        onToken = { piece ->
+                            if (accountToken(piece, counter)) onToken(piece)
+                        },
+                        isCancelled = isCancelled,
+                        maxTokens = maxTokens,
+                    )
+                    reconcileCall(result, counter, tokensBeforeCall)
+                    return result
+                } catch (e: Exception) {
+                    // A cancelled/failed transport may not return usage. Keep the
+                    // accepted-text estimate and mark the run as approximate.
+                    reconcileCall(ModelStreamResult(), counter, tokensBeforeCall)
+                    throw e
+                } finally {
+                    generationTimeMillis += (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
+                    if (activeModelStartedAt == startedAt) activeModelStartedAt = null
+                }
+            }
         }
 
         /** Возвращает true, если компакция прервана отменой или исчерпанием budget. */
@@ -235,12 +314,12 @@ object AgentEngine {
             sink.onStatus("Агент компактирует контекст...")
             val compaction = Compactor.compact(
                 messages = historyForBudget,
-                modelClient = modelClient,
+                modelClient = accountingClient,
                 isCancelled = { generationCancelled() },
-                acceptToken = { piece -> accountToken(piece) },
                 openCodeLimits = openCodeLimits,
             )
-            // Принятые куски уже учтены accountToken; tokensUsed не прибавляем повторно.
+            // The accounting wrapper already counted accepted pieces and reconciled
+            // provider usage; CompactionResult.tokensUsed is not added again.
             if (compaction.cancelled) {
                 if (isCancelled()) return true
                 if (tokenLimitReached || tokenBudgetExhausted()) markTokenLimit()
@@ -259,7 +338,10 @@ object AgentEngine {
         }
 
         fun publishLive(stepBuilder: StringBuilder, priorContinuationPrefix: String) {
-            val elapsedSec = (System.currentTimeMillis() - startTime) / 1000f
+            val activeElapsed = activeModelStartedAt?.let {
+                (System.currentTimeMillis() - it).coerceAtLeast(0L)
+            } ?: 0L
+            val elapsedSec = (generationTimeMillis + activeElapsed) / 1000f
             val speed = if (elapsedSec > 0.05f) totalTokens / elapsedSec else 0.0f
             sink.onLiveText(
                 displayText = session.stepsPrefix() + priorContinuationPrefix +
@@ -288,14 +370,12 @@ object AgentEngine {
                         headroom = outputHeadroom,
                     )
                 }
-                modelClient.stream(
+                accountingClient.stream(
                     messages = messages,
                     tools = tools,
                     onToken = { tokenPiece ->
-                        if (accountToken(tokenPiece)) {
-                            builder.append(tokenPiece)
-                            publishLive(builder, priorContinuationPrefix)
-                        }
+                        builder.append(tokenPiece)
+                        publishLive(builder, priorContinuationPrefix)
                     },
                     isCancelled = { generationCancelled() },
                     maxTokens = maxTokens,
@@ -303,7 +383,11 @@ object AgentEngine {
             } catch (e: Exception) {
                 // Некоторые клиенты бросают CancellationException при callback cancellation.
                 // Пользовательскую отмену и остановку по budget обрабатывает внешний цикл.
-                if (isCancelled() || tokenLimitReached) ModelStreamResult() else throw e
+                if (isCancelled() || tokenLimitReached || tokenBudgetExhausted()) {
+                    ModelStreamResult()
+                } else {
+                    throw e
+                }
             }
         }
 
@@ -356,7 +440,8 @@ object AgentEngine {
                         output = traceOutput(result.output),
                         reasoning = reasoningText,
                         tokens = tokens,
-                        modelStep = modelStep
+                        modelStep = modelStep,
+                        tokensAreApproximate = session.tokensAreApproximate
                     )
                 )
                 observations.append("<tool_result tool=\"${call.tool}\" status=\"denied\">\n")
@@ -492,7 +577,8 @@ object AgentEngine {
                         durationMs = modelStepDurationMs,
                         reasoning = stepReasoning,
                         tokens = modelStepTokens,
-                        modelStep = step
+                        modelStep = step,
+                        tokensAreApproximate = session.tokensAreApproximate
                     )
                 )
             }
@@ -644,7 +730,8 @@ object AgentEngine {
                             output = traceOutput(finalStepText),
                             durationMs = summaryDurationMs,
                             tokens = summaryTokens,
-                            modelStep = step
+                            modelStep = step,
+                            tokensAreApproximate = session.tokensAreApproximate
                         )
                     )
                 }
@@ -734,7 +821,9 @@ object AgentEngine {
             steps = session.steps(),
             cancelled = cancelled,
             stopReason = if (cancelled) null else stopReason,
-            compactionApplied = compactionApplied
+            compactionApplied = compactionApplied,
+            tokensAreApproximate = hasApproximateTokenCount,
+            generationTimeSeconds = generationTimeMillis / 1000f
         )
     }
 

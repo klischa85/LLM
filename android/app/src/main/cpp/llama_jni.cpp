@@ -21,6 +21,11 @@ static llama_model   * g_model   = nullptr;
 static llama_context * g_context = nullptr;
 static std::atomic<bool> g_stop_requested(false);
 static std::mutex g_llama_mutex;
+// Keeps the count returned by nativeGenerateWithCount tied to its own call,
+// even when another generation is requested immediately afterwards.
+static std::recursive_mutex g_generation_call_mutex;
+static int g_last_generated_count = 0;
+static bool g_last_generation_ok = false;
 static std::string g_last_error = "";
 
 static void llama_log_callback_capture(enum ggml_log_level level, const char * text, void * user_data) {
@@ -500,14 +505,20 @@ Java_com_klischa_llmnotes_LlamaBridge_nativeGenerate(
     jobject callback_obj
 ) {
     (void) thiz;
+    std::lock_guard<std::recursive_mutex> call_lock(g_generation_call_mutex);
     std::lock_guard<std::mutex> lock(g_llama_mutex);
+    g_last_generated_count = 0;
+    g_last_generation_ok = false;
     if (!g_model || !g_context) {
         LOGE("Модель не инициализирована!");
         return utf8_to_jstring(env, "Ошибка: модель не загружена.");
     }
 
     std::string prompt = jstring_to_utf8(env, prompt_str);
-    if (prompt.empty()) return utf8_to_jstring(env, "");
+    if (prompt.empty()) {
+        g_last_generation_ok = true;
+        return utf8_to_jstring(env, "");
+    }
 
     g_stop_requested.store(false);
 
@@ -555,6 +566,7 @@ Java_com_klischa_llmnotes_LlamaBridge_nativeGenerate(
         if (g_stop_requested.load()) {
             llama_batch_free(batch);
             if (callback_class) env->DeleteLocalRef(callback_class);
+            g_last_generation_ok = true;
             return utf8_to_jstring(env, "");
         }
         batch.n_tokens = 0;
@@ -723,7 +735,29 @@ Java_com_klischa_llmnotes_LlamaBridge_nativeGenerate(
 
     llama_batch_free(batch);
     if (callback_class) env->DeleteLocalRef(callback_class);
+    g_last_generated_count = generated_count;
+    g_last_generation_ok = true;
     return utf8_to_jstring(env, full_response);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_klischa_llmnotes_LlamaBridge_nativeGenerateWithCount(
+    JNIEnv *env,
+    jobject thiz,
+    jstring prompt_str,
+    jint max_tokens,
+    jfloat temperature,
+    jfloat top_p,
+    jobject callback_obj
+) {
+    // nativeGenerate takes the same recursive lock. Holding it here keeps the
+    // last count associated with this invocation until it has been read.
+    std::lock_guard<std::recursive_mutex> call_lock(g_generation_call_mutex);
+    jstring ignored_response = Java_com_klischa_llmnotes_LlamaBridge_nativeGenerate(
+        env, thiz, prompt_str, max_tokens, temperature, top_p, callback_obj
+    );
+    if (ignored_response != nullptr) env->DeleteLocalRef(ignored_response);
+    return g_last_generation_ok ? static_cast<jint>(g_last_generated_count) : static_cast<jint>(-1);
 }
 
 } // extern "C"

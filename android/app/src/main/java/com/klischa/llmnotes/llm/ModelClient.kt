@@ -38,11 +38,18 @@ interface ModelClient {
 /**
  * Результат одного шага. [finishReason] и [nativeToolCalls] есть только у
  * OpenAI-совместимых клиентов; локальная модель возвращает их пустыми.
+ * [generatedTokenCount] заполняется, когда транспорт или нативный движок сообщает
+ * точное число output tokens; иначе движок помечает оценку как приблизительную.
  */
 data class ModelStreamResult(
     val finishReason: String? = null,
-    val nativeToolCalls: List<AgentToolCall> = emptyList()
-)
+    val nativeToolCalls: List<AgentToolCall> = emptyList(),
+    /** Exact output-token count reported by the provider or native engine. */
+    val generatedTokenCount: Int? = null
+) {
+    val generatedTokensAreApproximate: Boolean
+        get() = generatedTokenCount == null
+}
 
 /**
  * Поведение клиента, от которого движок зависит вместо проверки провайдера:

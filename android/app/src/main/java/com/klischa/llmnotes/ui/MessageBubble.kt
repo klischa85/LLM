@@ -275,7 +275,7 @@ fun ChatMessageBubble(
                 ) {
                     if (!isUser && message.tokensPerSec != null && message.tokensPerSec > 0) {
                         Text(
-                            text = "${String.format("%.1f", message.tokensPerSec)} tok/s",
+                            text = "~${String.format("%.1f", message.tokensPerSec)} tok/s",
                             fontSize = 10.sp,
                             color = MaterialTheme.colorScheme.primary
                         )

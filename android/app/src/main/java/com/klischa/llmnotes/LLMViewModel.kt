@@ -2114,8 +2114,12 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (!isActiveEpoch()) return@launch
 
-                val totalElapsed = (System.currentTimeMillis() - session.startedAtMillis) / 1000f
-                val finalSpeed = if (totalElapsed > 0.05f) result.totalTokens / totalElapsed else 0.0f
+                val generationSeconds = result.generationTimeSeconds
+                val finalSpeed = if (generationSeconds > 0.05f) {
+                    result.totalTokens / generationSeconds
+                } else {
+                    0.0f
+                }
                 val completedMsg = ChatMessage(
                     id = assistantMsgId,
                     role = MessageRole.ASSISTANT,
@@ -2155,7 +2159,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         AgentStopReason.STEP_LIMIT -> "Достигнут лимит шагов агента."
                         null -> "Готово."
                     }
-                    "$reason Токенов: ~${result.totalTokens} (~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
+                    val tokenPrefix = if (result.tokensAreApproximate) "~" else ""
+                    "$reason Токенов: $tokenPrefix${result.totalTokens} " +
+                        "(~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
                 }
 
                 _uiState.update { current ->
@@ -2171,7 +2177,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         statusMessage = doneStatus,
                         totalTokensGenerated = result.totalTokens,
                         tokensPerSecond = finalSpeed,
-                        generationTimeSeconds = totalElapsed
+                        generationTimeSeconds = generationSeconds
                     )
                 }
                 if (modelClient.capabilities.isLocal) updateRamUsage()
@@ -2435,7 +2441,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                                     durationMs = 0L,
                                     reasoning = reasoningText,
                                     tokens = tokens,
-                                    modelStep = modelStep
+                                    modelStep = modelStep,
+                                    tokensAreApproximate = session.tokensAreApproximate
                                 )
                             )
                             session.addToolResult(
@@ -2507,7 +2514,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         durationMs = elapsedMs,
                         reasoning = reasoningText,
                         tokens = tokens,
-                        modelStep = modelStep
+                        modelStep = modelStep,
+                        tokensAreApproximate = session.tokensAreApproximate
                     )
                 )
                 updateAssistantStepsPreview(assistantMsgId, session)

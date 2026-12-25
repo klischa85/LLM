@@ -26,6 +26,7 @@ class AgentSession {
     private val history = ArrayList<ApiChatMessage>()
     private val todos = ArrayList<TodoItem>()
     private var totalTokens = 0
+    private var tokenCountApproximate = true
 
     val startedAtMillis: Long = System.currentTimeMillis()
 
@@ -120,13 +121,30 @@ class AgentSession {
 
     fun addTokens(count: Int) {
         if (count <= 0) return
+        adjustTokens(count)
+    }
+
+    /** Applies a signed correction when an exact count replaces a live estimate. */
+    fun adjustTokens(delta: Int) {
+        if (delta == 0) return
         synchronized(lock) {
-            totalTokens += count
+            totalTokens = (totalTokens.toLong() + delta)
+                .coerceIn(0L, Int.MAX_VALUE.toLong())
+                .toInt()
         }
     }
 
     val totalTokensCount: Int
         get() = synchronized(lock) { totalTokens }
+
+    val tokensAreApproximate: Boolean
+        get() = synchronized(lock) { tokenCountApproximate }
+
+    fun setTokensAreApproximate(value: Boolean) {
+        synchronized(lock) {
+            tokenCountApproximate = value
+        }
+    }
 
     /** Префикс `<agent_steps_json>` для отображения/сохранения, как раньше в ViewModel. */
     fun stepsPrefix(): String = ThoughtParser.encodeAgentSteps(steps())
@@ -139,6 +157,7 @@ class AgentSession {
             history.clear()
             todos.clear()
             totalTokens = 0
+            tokenCountApproximate = true
         }
     }
 

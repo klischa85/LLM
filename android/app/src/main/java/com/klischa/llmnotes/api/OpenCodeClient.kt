@@ -277,7 +277,9 @@ data class StreamCompletionResult(
     val finishReason: String? = null,
     val nativeToolCalls: List<AgentToolCall> = emptyList(),
     val receivedContentChars: Int = 0,
-    val receivedReasoningChars: Int = 0
+    val receivedReasoningChars: Int = 0,
+    /** Exact output tokens from provider usage, when the stream supplies it. */
+    val generatedTokenCount: Int? = null
 )
 
 /**
@@ -983,6 +985,7 @@ object OpenCodeClient {
     private class ThinkingParamNotSupportedException(message: String) : Exception(message)
     private class ToolsNotSupportedException(message: String) : Exception(message)
     private class MaxTokensNotSupportedException(message: String) : Exception(message)
+    private class StreamOptionsNotSupportedException(message: String) : Exception(message)
 
     private fun executeOpenAiWithFallbacks(
         provider: LLMProviderType,
@@ -1002,6 +1005,7 @@ object OpenCodeClient {
         var imagesEnabled = includeImages
         var thinkingParamEnabled = includeThinkingControlParam
         var toolsEnabled = tools
+        var usageEnabled = true
 
         // Each fallback is applied at most once. A retry can itself reject a
         // different optional field, so keep the loop instead of nesting catches.
@@ -1021,6 +1025,7 @@ object OpenCodeClient {
                     onToken = onToken,
                     isCancelled = isCancelled,
                     maxTokens = maxTokens,
+                    includeUsage = usageEnabled,
                 )
             } catch (e: VisionNotSupportedException) {
                 if (!imagesEnabled) throw e
@@ -1041,6 +1046,10 @@ object OpenCodeClient {
                 // one must remain an explicit provider error.
                 Log.w(TAG, "Провайдер ${provider.displayName} не принял max_tokens; запрошенный лимит сохранён как ошибка.")
                 throw e
+            } catch (e: StreamOptionsNotSupportedException) {
+                if (!usageEnabled) throw e
+                Log.w(TAG, "Провайдер ${provider.displayName} не поддерживает usage в стриме; используем оценку текста.")
+                usageEnabled = false
             }
         }
     }
@@ -1058,7 +1067,8 @@ object OpenCodeClient {
         tools: List<ToolDefinition> = emptyList(),
         onToken: (String) -> Unit,
         isCancelled: () -> Boolean,
-        maxTokens: Int? = null
+        maxTokens: Int? = null,
+        includeUsage: Boolean = true
     ): StreamCompletionResult {
         val base = resolveBaseUrl(provider, customBaseUrl)
         if (base.isBlank()) {
@@ -1096,6 +1106,9 @@ object OpenCodeClient {
             val rootJson = JSONObject().apply {
                 put("model", model)
                 put("stream", true)
+                if (includeUsage) {
+                    put("stream_options", JSONObject().put("include_usage", true))
+                }
                 if (maxTokens != null) {
                     put("max_tokens", maxTokens)
                 }
@@ -1159,6 +1172,19 @@ object OpenCodeClient {
                 val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $responseCode"
                 val cleanErr = extractCleanApiError(err)
 
+                if (includeUsage && responseCode in listOf(400, 422)) {
+                    val low = cleanErr.lowercase(Locale.US)
+                    val namesStreamOptions = low.contains("stream_options") ||
+                        low.contains("include_usage")
+                    val namesUsage = namesStreamOptions || low.contains("usage")
+                    val rejectsParameter = low.contains("unknown") ||
+                        low.contains("unrecognized") || low.contains("not supported") ||
+                        low.contains("unsupported") || low.contains("invalid parameter")
+                    if (namesStreamOptions || (namesUsage && rejectsParameter)) {
+                        throw StreamOptionsNotSupportedException(cleanErr)
+                    }
+                }
+
                 if (maxTokens != null && responseCode in listOf(400, 422)) {
                     val low = cleanErr.lowercase(Locale.US)
                     val namesOutputLimit = low.contains("max_tokens") ||
@@ -1204,6 +1230,7 @@ object OpenCodeClient {
             var finishReason: String? = null
             var receivedContentChars = 0
             var receivedReasoningChars = 0
+            var generatedTokenCount: Int? = null
             val nativeToolNames = linkedMapOf<Int, StringBuilder>()
             val nativeToolArgs = linkedMapOf<Int, StringBuilder>()
             var streamErrorMessage: String? = null
@@ -1224,6 +1251,10 @@ object OpenCodeClient {
                             JSONObject(payload)
                         } catch (_: Exception) {
                             continue
+                        }
+
+                        outputTokenCount(chunkJson.optJSONObject("usage"))?.let {
+                            generatedTokenCount = it
                         }
 
                         if (chunkJson.has("error") && !chunkJson.isNull("error")) {
@@ -1359,7 +1390,8 @@ object OpenCodeClient {
                 finishReason = finishReason,
                 nativeToolCalls = assembledNativeCalls,
                 receivedContentChars = receivedContentChars,
-                receivedReasoningChars = receivedReasoningChars
+                receivedReasoningChars = receivedReasoningChars,
+                generatedTokenCount = generatedTokenCount
             )
         } finally {
             conn?.disconnect()
@@ -1524,6 +1556,7 @@ object OpenCodeClient {
             var finishReason: String? = null
             var receivedContentChars = 0
             var receivedReasoningChars = 0
+            var generatedTokenCount: Int? = null
             var isThinking = false
             val nativeToolNames = linkedMapOf<Int, StringBuilder>()
             val nativeToolArgs = linkedMapOf<Int, StringBuilder>()
@@ -1542,6 +1575,13 @@ object OpenCodeClient {
                     } catch (_: Exception) {
                         continue
                     }
+
+                    val eventUsage = when (ev.optString("type")) {
+                        "message_start" -> ev.optJSONObject("message")?.optJSONObject("usage")
+                        "message_delta" -> ev.optJSONObject("usage")
+                        else -> null
+                    }
+                    outputTokenCount(eventUsage)?.let { generatedTokenCount = it }
 
                     when (ev.optString("type")) {
                         "error" -> {
@@ -1656,11 +1696,25 @@ object OpenCodeClient {
                 finishReason = finishReason,
                 nativeToolCalls = assembledNativeCalls,
                 receivedContentChars = receivedContentChars,
-                receivedReasoningChars = receivedReasoningChars
+                receivedReasoningChars = receivedReasoningChars,
+                generatedTokenCount = generatedTokenCount
             )
         } finally {
             conn?.disconnect()
         }
+    }
+
+    /** Reads output usage without confusing it with prompt or total tokens. */
+    private fun outputTokenCount(usage: JSONObject?): Int? {
+        if (usage == null) return null
+        for (key in listOf("completion_tokens", "output_tokens")) {
+            val value = usage.opt(key)
+            if (value is Number) {
+                val count = value.toLong()
+                if (count in 0L..Int.MAX_VALUE.toLong()) return count.toInt()
+            }
+        }
+        return null
     }
 
     private fun extractCleanApiError(err: String): String {

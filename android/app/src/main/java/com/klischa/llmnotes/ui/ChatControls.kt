@@ -87,7 +87,7 @@ fun DeviceStatusStrip(uiState: UiState) {
                     }
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = "${String.format("%.1f", uiState.tokensPerSecond)} tok/s",
+                        text = "~${String.format("%.1f", uiState.tokensPerSecond)} tok/s",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = MaterialTheme.colorScheme.primary
                     )

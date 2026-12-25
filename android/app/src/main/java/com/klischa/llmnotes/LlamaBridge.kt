@@ -40,6 +40,19 @@ object LlamaBridge {
         topP: Float,
         callback: TokenCallback?
     ): String
+
+    /**
+     * Same generation as [nativeGenerate], but returns the native generated-token
+     * count. A negative value means that generation failed before a count was
+     * available; callers must then use their fallback estimate.
+     */
+    external fun nativeGenerateWithCount(
+        prompt: String,
+        maxTokens: Int,
+        temperature: Float,
+        topP: Float,
+        callback: TokenCallback?
+    ): Int
     external fun nativeStop()
     external fun nativeUnload()
 

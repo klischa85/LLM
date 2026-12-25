@@ -78,7 +78,8 @@ class OpenAiCompatibleClient(
         )
         return ModelStreamResult(
             finishReason = result.finishReason,
-            nativeToolCalls = result.nativeToolCalls
+            nativeToolCalls = result.nativeToolCalls,
+            generatedTokenCount = result.generatedTokenCount
         )
     }
 }

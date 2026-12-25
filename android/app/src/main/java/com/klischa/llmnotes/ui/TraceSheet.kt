@@ -158,7 +158,9 @@ private fun AgentStepItemCard(
     }
     val stepNumber = if (step.modelStep > 0) step.modelStep else step.index
     val toolLabel = if (step.tool == "model") "LLM" else step.tool
-    val tokensLabel = step.tokens?.toString() ?: "—"
+    val tokensLabel = step.tokens?.let {
+        (if (step.tokensAreApproximate) "~" else "") + it
+    } ?: "—"
     val durationText = durationLabel ?: "—"
 
     Surface(

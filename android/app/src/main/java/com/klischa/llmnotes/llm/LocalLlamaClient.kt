@@ -52,7 +52,7 @@ class LocalLlamaClient(
         )
         val mirror = StringBuilder()
 
-        LlamaBridge.nativeGenerate(
+        val generatedCount = LlamaBridge.nativeGenerateWithCount(
             formattedPrompt,
             maxTokens ?: 2_048,
             temperature,
@@ -82,6 +82,11 @@ class LocalLlamaClient(
                 }
             }
         )
-        return ModelStreamResult()
+        return if (generatedCount >= 0) {
+            ModelStreamResult(generatedTokenCount = generatedCount)
+        } else {
+            // Native errors are not usage counts; retain the text-estimate fallback.
+            ModelStreamResult()
+        }
     }
 }

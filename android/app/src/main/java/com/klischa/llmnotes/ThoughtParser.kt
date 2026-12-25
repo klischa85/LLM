@@ -15,7 +15,9 @@ data class AgentStepLog(
     /** Tokens accepted from the model turn that produced this tool call; null for legacy logs. */
     val tokens: Int? = null,
     /** One-based model-loop step; 0 means that the legacy log has no such number. */
-    val modelStep: Int = 0
+    val modelStep: Int = 0,
+    /** Legacy logs and text-estimated counts are approximate unless marked exact. */
+    val tokensAreApproximate: Boolean = true
 )
 
 data class ParsedMessage(
@@ -102,7 +104,10 @@ object ThoughtParser {
                 if (step.output.isNotBlank()) put("o", step.output)
                 if (step.durationMs > 0L) put("d", step.durationMs)
                 if (step.reasoning.isNotBlank()) put("r", step.reasoning)
-                step.tokens?.let { put("tokens", it) }
+                step.tokens?.let {
+                    put("tokens", it)
+                    put("tokensApprox", step.tokensAreApproximate)
+                }
                 if (step.modelStep > 0) put("ms", step.modelStep)
             })
         }
@@ -127,7 +132,8 @@ object ThoughtParser {
                         durationMs = obj.optLong("d", 0L),
                         reasoning = obj.optString("r", ""),
                         tokens = (obj.opt("tokens") as? Number)?.toInt(),
-                        modelStep = obj.optInt("ms", 0)
+                        modelStep = obj.optInt("ms", 0),
+                        tokensAreApproximate = obj.optBoolean("tokensApprox", true)
                     )
                 )
             }

@@ -141,7 +141,7 @@ object Compactor {
         }
 
         try {
-            modelClient.stream(
+            val streamResult = modelClient.stream(
                 messages = summaryMessages,
                 tools = emptyList(),
                 onToken = { piece ->
@@ -154,6 +154,10 @@ object Compactor {
                 isCancelled = isCancelled,
                 maxTokens = maxTokens,
             )
+            streamResult.generatedTokenCount?.let { exactCount ->
+                summaryTokens.reconcile(exactCount, isExact = true)
+                tokensUsed = summaryTokens.value
+            }
             if (!isCancelled()) {
                 val cleaned = ThoughtParser.cleanStopTokens(summaryBuilder.toString())
                 val parsed = ThoughtParser.parse(cleaned, isStreaming = false)

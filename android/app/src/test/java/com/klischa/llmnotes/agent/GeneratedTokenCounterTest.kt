@@ -41,4 +41,29 @@ class GeneratedTokenCounterTest {
         assertEquals(1, counter.add("x"))
         assertEquals(1, counter.value)
     }
+
+    @Test
+    fun exactUsageCanReplaceEstimateInBothDirections() {
+        val counter = GeneratedTokenCounter()
+        counter.add("a very long streamed answer")
+        val estimate = counter.value
+
+        assertEquals(3 - estimate, counter.reconcile(3, isExact = true))
+        assertEquals(3, counter.value)
+        assertEquals(true, counter.isExact)
+        assertEquals(0, counter.add("ignored after exact usage"))
+
+        assertEquals(2, counter.reconcile(5, isExact = true))
+        assertEquals(5, counter.value)
+    }
+
+    @Test
+    fun callbackModeIsExplicitAndStillIgnoresEmptyCallbacks() {
+        val counter = GeneratedTokenCounter(countCallbacks = true)
+
+        assertEquals(0, counter.add(""))
+        assertEquals(1, counter.add("one"))
+        assertEquals(1, counter.add("two"))
+        assertEquals(2, counter.value)
+    }
 }
