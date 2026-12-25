@@ -13,6 +13,7 @@ import com.klischa.llmnotes.agent.AgentEngine
 import com.klischa.llmnotes.agent.AgentEngineConfig
 import com.klischa.llmnotes.agent.AgentEventSink
 import com.klischa.llmnotes.agent.AgentSession
+import com.klischa.llmnotes.agent.AgentStopReason
 import com.klischa.llmnotes.agent.AgentToolBatchResult
 import com.klischa.llmnotes.agent.AgentToolExecutor
 import com.klischa.llmnotes.api.ApiChatMessage
@@ -28,6 +29,7 @@ import com.klischa.llmnotes.security.SecureKeyStore
 import com.klischa.llmnotes.ui.buildDeepSeekSystemPrefix
 import com.klischa.llmnotes.web.DeepSeekWebBridge
 import com.klischa.llmnotes.web.DeepSeekWebController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,6 +39,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
@@ -201,6 +204,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val TAG = "LLMViewModel"
         private const val MAX_AGENT_STEPS = 20
+        private const val AGENT_TOOL_TIMEOUT_MS = 30_000L
+        private const val MAX_CONSECUTIVE_IDENTICAL_CALLS = 3
         private const val MAX_CONSECUTIVE_RECOVERIES = 2
         private const val PREFS_NAME = "llm_app_prefs"
         private const val PREF_LAST_MODEL_PATH = "last_model_path"
@@ -1902,7 +1907,10 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 blankPrompt = cap.recovery.blank,
                 lengthContinuationPrompt = cap.recovery.lengthContinuationPrompt,
                 observationSuffix = cap.recovery.observationSuffix,
-                stepLimitPrompt = cap.recovery.stepLimitPrompt
+                stepLimitPrompt = cap.recovery.stepLimitPrompt,
+                maxTokens = if (agentEnabled) cap.maxRunTokens else Int.MAX_VALUE,
+                maxConsecutiveIdenticalCalls = MAX_CONSECUTIVE_IDENTICAL_CALLS,
+                toolTimeoutMs = AGENT_TOOL_TIMEOUT_MS
             )
             val sink = object : AgentEventSink {
                 override fun onLiveText(
@@ -1933,6 +1941,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             val toolExecutor = object : AgentToolExecutor {
+                // Approval wait is interactive; actual tool calls have their own timeout below.
+                override val timeoutIncludesApproval: Boolean get() = false
+
                 override suspend fun executeBatch(
                     calls: List<AgentToolCall>,
                     reasoningText: String,
@@ -1945,7 +1956,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         confirmMode = activeConfirmMode,
                         assistantMsgId = assistantMsgId,
                         reasoningText = reasoningText,
-                        isCancelled = isCancelled
+                        isCancelled = isCancelled,
+                        toolTimeoutMs = config.toolTimeoutMs
                     )
                 }
             }
@@ -1979,7 +1991,13 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 val doneStatus = if (result.cancelled) {
                     "Генерация остановлена пользователем"
                 } else {
-                    "Готово. Токенов: ${result.totalTokens} (~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
+                    val reason = when (result.stopReason) {
+                        AgentStopReason.TOKEN_LIMIT -> "Остановлено по лимиту токенов."
+                        AgentStopReason.REPEATED_CALL -> "Остановлено: обнаружен повторяющийся вызов инструмента."
+                        AgentStopReason.STEP_LIMIT -> "Достигнут лимит шагов агента."
+                        null -> "Готово."
+                    }
+                    "$reason Токенов: ${result.totalTokens} (~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
                 }
 
                 _uiState.update { current ->
@@ -2040,6 +2058,49 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Выполняет один инструмент с независимым таймаутом и error result для модели. */
+    private suspend fun executeToolWithTimeout(
+        call: AgentToolCall,
+        chatId: String,
+        defaultTimeoutMs: Long
+    ): AgentToolResult {
+        // Termux уже имеет собственный timeout_sec; не обрезаем его раньше
+        // запрошенного моделью времени, а внешний guard ставим с небольшим запасом.
+        val timeoutMs = if (call.tool == "run_termux" && defaultTimeoutMs > 0) {
+            val termuxTimeoutMs = call.args.optInt("timeout_sec", 35).coerceIn(5, 180) * 1_000L
+            maxOf(defaultTimeoutMs, termuxTimeoutMs + 5_000L)
+        } else {
+            defaultTimeoutMs
+        }
+
+        val executed = try {
+            if (timeoutMs > 0) {
+                withTimeoutOrNull(timeoutMs) {
+                    AgentTools.execute(getApplication(), call, chatId = chatId)
+                }
+            } else {
+                AgentTools.execute(getApplication(), call, chatId = chatId)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AgentToolResult(
+                tool = call.tool,
+                ok = false,
+                summary = "Ошибка ${call.tool}: ${e.message}",
+                output = "Ошибка при выполнении ${call.tool}: ${e.message ?: e.javaClass.simpleName}"
+            )
+        }
+
+        return executed ?: AgentToolResult(
+            tool = call.tool,
+            ok = false,
+            summary = "Таймаут ${call.tool}",
+            output = "Инструмент '${call.tool}' не завершился за ${timeoutMs / 1_000} с. " +
+                "Ошибка передана модели как наблюдение; измените команду или уменьшите объём работы."
+        )
+    }
+
     private suspend fun executeAgentToolCalls(
         session: AgentSession,
         chatId: String,
@@ -2047,138 +2108,142 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         confirmMode: AgentConfirmationMode,
         assistantMsgId: String,
         reasoningText: String,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        toolTimeoutMs: Long
     ): AgentToolBatchResult {
         val observations = StringBuilder()
         val capturedImages = mutableListOf<String>()
 
-        for (call in calls) {
-            if (isCancelled()) break
-            session.addToolCall(call)
+        try {
+            for (call in calls) {
+                if (isCancelled()) break
+                session.addToolCall(call)
 
-            val argsDisplay = AgentTools.formatArgsForDisplay(call).take(2000)
+                val argsDisplay = AgentTools.formatArgsForDisplay(call).take(2000)
 
-            if (AgentTools.needsConfirmation(call, confirmMode)) {
-                val approval = AgentTools.buildApprovalPrompt(call)
-                // rawJson содержит разный envelope у native/text parsers; args + tool дают
-                // один identity для одинакового вызова в обоих протоколах.
-                val argsJson = call.args.toString()
-                val hasGrant = (approval.canGrantSession || approval.canGrantFolder) &&
-                    permissionGate.isAllowed(
-                        chatId = chatId,
-                        tool = call.tool,
-                        argsJson = argsJson,
-                        folderPath = approval.folderPath
-                    )
-
-                if (!hasGrant) {
-                    val deferred = CompletableDeferred<ToolApprovalDecision>()
-                    pendingApprovalDeferred = deferred
-                    _uiState.update {
-                        it.copy(
-                            pendingToolApproval = approval,
-                            activeToolStatus = "⏳ Ожидание подтверждения: ${approval.title}",
-                            statusMessage = "Подтвердите действие агента в чате"
+                if (AgentTools.needsConfirmation(call, confirmMode)) {
+                    val approval = AgentTools.buildApprovalPrompt(call)
+                    // rawJson содержит разный envelope у native/text parsers; args + tool дают
+                    // один identity для одинакового вызова в обоих протоколах.
+                    val argsJson = call.args.toString()
+                    val hasGrant = (approval.canGrantSession || approval.canGrantFolder) &&
+                        permissionGate.isAllowed(
+                            chatId = chatId,
+                            tool = call.tool,
+                            argsJson = argsJson,
+                            folderPath = approval.folderPath
                         )
-                    }
 
-                    val decision = deferred.await()
-                    pendingApprovalDeferred = null
-                    _uiState.update { it.copy(pendingToolApproval = null) }
-
-                    val approved = when (decision) {
-                        ToolApprovalDecision.APPROVE_ONCE -> true
-                        ToolApprovalDecision.APPROVE_SESSION -> {
-                            val allowed = approval.canGrantSession && !isCancelled()
-                            if (allowed) {
-                                permissionGate.grantSession(chatId, call.tool, argsJson)
-                            }
-                            allowed
-                        }
-                        ToolApprovalDecision.APPROVE_FOLDER -> {
-                            val allowed = approval.canGrantFolder &&
-                                approval.folderPath.isNotBlank() && !isCancelled()
-                            if (allowed) {
-                                permissionGate.grantFolder(chatId, call.tool, approval.folderPath)
-                            }
-                            allowed
-                        }
-                        ToolApprovalDecision.DENY -> false
-                    }
-
-                    if (!approved || isCancelled()) {
-                        val shortTarget = approval.targetDisplay.lineSequence().firstOrNull()?.take(56) ?: ""
-                        session.addStep(
-                            AgentStepLog(
-                                index = session.steps().size + 1,
-                                tool = call.tool,
-                                status = "denied",
-                                summary = "Отклонено: ${approval.title} ($shortTarget)",
-                                argsPreview = argsDisplay,
-                                output = "Операция отклонена пользователем.",
-                                durationMs = 0L,
-                                reasoning = reasoningText
+                    if (!hasGrant) {
+                        val deferred = CompletableDeferred<ToolApprovalDecision>()
+                        pendingApprovalDeferred = deferred
+                        _uiState.update {
+                            it.copy(
+                                pendingToolApproval = approval,
+                                activeToolStatus = "⏳ Ожидание подтверждения: ${approval.title}",
+                                statusMessage = "Подтвердите действие агента в чате"
                             )
-                        )
-                        session.addToolResult(
-                            AgentToolResult(
-                                tool = call.tool,
-                                ok = false,
-                                summary = "Отклонено: ${approval.title}",
-                                output = "Операция отклонена пользователем."
+                        }
+
+                        val decision = deferred.await()
+                        pendingApprovalDeferred = null
+                        _uiState.update { it.copy(pendingToolApproval = null) }
+
+                        val approved = when (decision) {
+                            ToolApprovalDecision.APPROVE_ONCE -> true
+                            ToolApprovalDecision.APPROVE_SESSION -> {
+                                val allowed = approval.canGrantSession && !isCancelled()
+                                if (allowed) {
+                                    permissionGate.grantSession(chatId, call.tool, argsJson)
+                                }
+                                allowed
+                            }
+                            ToolApprovalDecision.APPROVE_FOLDER -> {
+                                val allowed = approval.canGrantFolder &&
+                                    approval.folderPath.isNotBlank() && !isCancelled()
+                                if (allowed) {
+                                    permissionGate.grantFolder(chatId, call.tool, approval.folderPath)
+                                }
+                                allowed
+                            }
+                            ToolApprovalDecision.DENY -> false
+                        }
+
+                        if (!approved || isCancelled()) {
+                            val shortTarget = approval.targetDisplay.lineSequence().firstOrNull()?.take(56) ?: ""
+                            session.addStep(
+                                AgentStepLog(
+                                    index = session.steps().size + 1,
+                                    tool = call.tool,
+                                    status = "denied",
+                                    summary = "Отклонено: ${approval.title} ($shortTarget)",
+                                    argsPreview = argsDisplay,
+                                    output = "Операция отклонена пользователем.",
+                                    durationMs = 0L,
+                                    reasoning = reasoningText
+                                )
                             )
-                        )
-                        updateAssistantStepsPreview(assistantMsgId, session)
-                        observations.append("<tool_result tool=\"${call.tool}\" status=\"denied\">\n")
-                        observations.append("[Отклонено пользователем] Пользователь запретил выполнять операцию '${approval.title}' для '$shortTarget'.")
-                        observations.append("\n</tool_result>\n")
-                        continue
+                            session.addToolResult(
+                                AgentToolResult(
+                                    tool = call.tool,
+                                    ok = false,
+                                    summary = "Отклонено: ${approval.title}",
+                                    output = "Операция отклонена пользователем."
+                                )
+                            )
+                            updateAssistantStepsPreview(assistantMsgId, session)
+                            observations.append("<tool_result tool=\"${call.tool}\" status=\"denied\">\n")
+                            observations.append("[Отклонено пользователем] Пользователь запретил выполнять операцию '${approval.title}' для '$shortTarget'.")
+                            observations.append("\n</tool_result>\n")
+                            continue
+                        }
                     }
                 }
-            }
 
-            val isBrowserTool = call.tool.startsWith("browser_")
-            _uiState.update {
-                it.copy(
-                    activeToolStatus = if (isBrowserTool) "🌐 Браузер: ${call.tool}..." else "⚙️ Выполняется: ${call.tool}...",
-                    statusMessage = if (isBrowserTool) "Агент работает в браузере (${call.tool})..." else "Агент выполняет ${call.tool}..."
+                val isBrowserTool = call.tool.startsWith("browser_")
+                _uiState.update {
+                    it.copy(
+                        activeToolStatus = if (isBrowserTool) "🌐 Браузер: ${call.tool}..." else "⚙️ Выполняется: ${call.tool}...",
+                        statusMessage = if (isBrowserTool) "Агент работает в браузере (${call.tool})..." else "Агент выполняет ${call.tool}..."
+                    )
+                }
+
+                val t0 = System.currentTimeMillis()
+                val res = executeToolWithTimeout(call, chatId, toolTimeoutMs)
+                val elapsedMs = System.currentTimeMillis() - t0
+                session.addToolResult(res)
+                if (call.tool == "todo_write" && res.ok) {
+                    // Следующий модельный шаг получит уже обновлённый системный todo-блок.
+                    session.setTodos(dbHelper.getTodos(chatId))
+                }
+
+                if (!res.imageDataUrl.isNullOrBlank()) {
+                    capturedImages.add(res.imageDataUrl)
+                }
+
+                session.addStep(
+                    AgentStepLog(
+                        index = session.steps().size + 1,
+                        tool = call.tool,
+                        status = if (res.ok) "ok" else "error",
+                        summary = res.summary,
+                        argsPreview = argsDisplay,
+                        output = res.output.take(4000),
+                        durationMs = elapsedMs,
+                        reasoning = reasoningText
+                    )
                 )
+                updateAssistantStepsPreview(assistantMsgId, session)
+
+                observations.append("<tool_result tool=\"${call.tool}\" status=\"${if (res.ok) "ok" else "error"}\">\n")
+                observations.append(res.output)
+                observations.append("\n</tool_result>\n")
             }
 
-            val t0 = System.currentTimeMillis()
-            val res = AgentTools.execute(getApplication(), call, chatId = chatId)
-            val elapsedMs = System.currentTimeMillis() - t0
-            session.addToolResult(res)
-            if (call.tool == "todo_write" && res.ok) {
-                // Следующий модельный шаг получит уже обновлённый системный todo-блок.
-                session.setTodos(dbHelper.getTodos(chatId))
-            }
-
-            if (!res.imageDataUrl.isNullOrBlank()) {
-                capturedImages.add(res.imageDataUrl)
-            }
-
-            session.addStep(
-                AgentStepLog(
-                    index = session.steps().size + 1,
-                    tool = call.tool,
-                    status = if (res.ok) "ok" else "error",
-                    summary = res.summary,
-                    argsPreview = argsDisplay,
-                    output = res.output.take(4000),
-                    durationMs = elapsedMs,
-                    reasoning = reasoningText
-                )
-            )
-            updateAssistantStepsPreview(assistantMsgId, session)
-
-            observations.append("<tool_result tool=\"${call.tool}\" status=\"${if (res.ok) "ok" else "error"}\">\n")
-            observations.append(res.output)
-            observations.append("\n</tool_result>\n")
+            return AgentToolBatchResult(observations.toString().trim(), capturedImages)
+        } finally {
+            _uiState.update { it.copy(activeToolStatus = null) }
         }
-
-        _uiState.update { it.copy(activeToolStatus = null) }
-        return AgentToolBatchResult(observations.toString().trim(), capturedImages)
     }
 
     private fun updateAssistantStepsPreview(assistantMsgId: String, session: AgentSession) {

@@ -33,7 +33,8 @@ class LocalLlamaClient(
         observationMaxChars = 4000,
         malformedAnswerPreviewChars = 200,
         notifyObservationStep = false,
-        recovery = RecoveryPrompts.local()
+        recovery = RecoveryPrompts.local(),
+        maxRunTokens = 4_096
     )
 
     override suspend fun stream(
@@ -55,7 +56,11 @@ class LocalLlamaClient(
             temperature,
             topP,
             LlamaBridge.TokenCallback { tokenPiece ->
-                if (!isCancelled()) {
+                if (isCancelled()) {
+                    // Callback suppression alone не останавливает native generate:
+                    // иначе max tokens/local cancellation ждёт собственный лимит модели.
+                    LlamaBridge.stopGeneration()
+                } else {
                     mirror.append(tokenPiece)
                     val markerIndex = ThoughtParser.STOP_MARKERS.firstNotNullOfOrNull { marker ->
                         mirror.indexOf(marker).takeIf { it != -1 }

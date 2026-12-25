@@ -5,7 +5,11 @@ import com.klischa.llmnotes.AgentTools
 import com.klischa.llmnotes.ThoughtParser
 import com.klischa.llmnotes.api.ApiChatMessage
 import com.klischa.llmnotes.llm.ModelClient
+import com.klischa.llmnotes.llm.ModelStreamResult
 import com.klischa.llmnotes.llm.RecoveryPrompts
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Результат выполнения одной партии вызовов инструментов. */
 data class AgentToolBatchResult(
@@ -16,8 +20,13 @@ data class AgentToolBatchResult(
 /**
  * Исполнитель инструментов. Реализация живёт в ViewModel, потому что подтверждения
  * и живой статус принадлежат UI-состоянию; движок знает только этот контракт.
+ * Исполнитель ограничивает каждый фактический вызов инструмента таймаутом;
+ * ожидание подтверждения пользователя в этот таймаут не входит.
  */
 interface AgentToolExecutor {
+    /** True для batch timeout, включающего ожидание approval; ViewModel переопределяет false. */
+    val timeoutIncludesApproval: Boolean get() = true
+
     suspend fun executeBatch(
         calls: List<AgentToolCall>,
         reasoningText: String,
@@ -37,11 +46,17 @@ interface AgentEventSink {
     fun onStatus(message: String)
 }
 
+/** Причина принудительной остановки агентного запуска, не связанная с отменой пользователем. */
+enum class AgentStopReason {
+    STEP_LIMIT,
+    TOKEN_LIMIT,
+    REPEATED_CALL
+}
+
 /**
  * Поведение цикла, в котором облачный и локальный контуры раньше различались.
- * Значения по умолчанию — поведение облачного контура; локальный источник
- * получает свою конфигурацию в ViewModel. Этап 6 заменит часть флагов
- * настоящими стоп-условиями.
+ * Значения по умолчанию сохраняют прежнее поведение; лимиты Этапа 6 можно
+ * переопределить без изменения транспортного клиента.
  */
 data class AgentEngineConfig(
     val maxSteps: Int,
@@ -68,7 +83,13 @@ data class AgentEngineConfig(
     val blankPrompt: (String?) -> String = RecoveryPrompts.cloud().blank,
     val lengthContinuationPrompt: String = RecoveryPrompts.cloud().lengthContinuationPrompt,
     val observationSuffix: String = RecoveryPrompts.cloud().observationSuffix,
-    val stepLimitPrompt: (Int) -> String = RecoveryPrompts.cloud().stepLimitPrompt
+    val stepLimitPrompt: (Int) -> String = RecoveryPrompts.cloud().stepLimitPrompt,
+    /** Общий лимит токенов генерации одного запуска; 0 или отрицательное значение отключает лимит. */
+    val maxTokens: Int = Int.MAX_VALUE,
+    /** Остановить batch до выполнения вызова, если он повторяется подряд столько раз. */
+    val maxConsecutiveIdenticalCalls: Int = 3,
+    /** Таймаут фактического выполнения инструмента; ожидание одобрения не включено. */
+    val toolTimeoutMs: Long = 30_000L
 )
 
 /** Итог запуска движка. Сохранение в БД и виджет — ответственность вызывающего. */
@@ -76,7 +97,8 @@ data class AgentRunResult(
     val finalText: String,
     val totalTokens: Int,
     val steps: List<com.klischa.llmnotes.AgentStepLog>,
-    val cancelled: Boolean
+    val cancelled: Boolean,
+    val stopReason: AgentStopReason? = null
 )
 
 /**
@@ -117,10 +139,44 @@ object AgentEngine {
         var accumulatedAnswerParts = StringBuilder()
         var consecutiveRecoveries = 0
         var lengthContinuationUsed = false
+        var stopReason: AgentStopReason? = null
+        var tokenLimitReached = false
+        var lastCallSignature: String? = null
+        var consecutiveIdenticalCalls = 0
 
-        /** Возвращает true, если компакция прервана отменой. */
+        fun tokenBudgetExhausted(): Boolean =
+            config.maxTokens > 0 && totalTokens >= config.maxTokens
+
+        fun markTokenLimit() {
+            tokenLimitReached = true
+            stopReason = AgentStopReason.TOKEN_LIMIT
+        }
+
+        /** Cancellation модели включает и budget: он не помечается как отмена пользователем. */
+        fun generationCancelled(): Boolean =
+            isCancelled() || tokenLimitReached || tokenBudgetExhausted()
+
+        /** Учитывает один принятый кусок токена и возвращает false после исчерпания лимита. */
+        fun accountToken(): Boolean {
+            if (isCancelled() || tokenLimitReached) return false
+            if (tokenBudgetExhausted()) {
+                markTokenLimit()
+                return false
+            }
+            totalTokens++
+            session.addTokens(1)
+            if (tokenBudgetExhausted()) markTokenLimit()
+            return true
+        }
+
+        /** Возвращает true, если компакция прервана отменой или исчерпанием budget. */
         suspend fun compactHistoryIfNeeded(): Boolean {
-            if (isCancelled() || !config.agentEnabled) return isCancelled()
+            if (isCancelled()) return true
+            if (tokenLimitReached || tokenBudgetExhausted()) {
+                markTokenLimit()
+                return true
+            }
+            if (!config.agentEnabled) return false
             val historyForBudget = session.history()
             val capabilities = modelClient.capabilities
             if (!ContextBuilder.shouldCompact(
@@ -137,11 +193,19 @@ object AgentEngine {
             val compaction = Compactor.compact(
                 messages = historyForBudget,
                 modelClient = modelClient,
-                isCancelled = isCancelled
+                isCancelled = { generationCancelled() },
+                acceptToken = { accountToken() }
             )
-            totalTokens += compaction.tokensUsed
-            session.addTokens(compaction.tokensUsed)
-            if (compaction.cancelled) return true
+            // Принятые куски уже учтены accountToken; tokensUsed не прибавляем повторно.
+            if (compaction.cancelled) {
+                if (isCancelled()) return true
+                if (tokenLimitReached || tokenBudgetExhausted()) markTokenLimit()
+                return true
+            }
+            if (tokenLimitReached || tokenBudgetExhausted()) {
+                markTokenLimit()
+                return true
+            }
             if (compaction.compacted) session.replaceHistory(compaction.history)
             return isCancelled()
         }
@@ -158,6 +222,59 @@ object AgentEngine {
             )
         }
 
+        /** Единая точка генерации: accounting, cancellation и live preview не дублируются. */
+        suspend fun streamModel(
+            messages: List<ApiChatMessage>,
+            tools: List<ToolDefinition>,
+            builder: StringBuilder,
+            priorContinuationPrefix: String
+        ): ModelStreamResult {
+            return try {
+                modelClient.stream(
+                    messages = messages,
+                    tools = tools,
+                    onToken = { tokenPiece ->
+                        if (accountToken()) {
+                            builder.append(tokenPiece)
+                            publishLive(builder, priorContinuationPrefix)
+                        }
+                    },
+                    isCancelled = { generationCancelled() }
+                )
+            } catch (e: Exception) {
+                // Некоторые клиенты бросают CancellationException при callback cancellation.
+                // Пользовательскую отмену и остановку по budget обрабатывает внешний цикл.
+                if (isCancelled() || tokenLimitReached) ModelStreamResult() else throw e
+            }
+        }
+
+        fun callSignature(call: AgentToolCall): String =
+            call.tool + "\u0000" + call.args.toString()
+
+        fun resetRepeatGuard() {
+            lastCallSignature = null
+            consecutiveIdenticalCalls = 0
+        }
+
+        /**
+         * Проверяет пакет атомарно: при третьем подряд одинаковом вызове пакет
+         * не выполняется, поэтому побочный эффект третьего вызова невозможен.
+         */
+        fun findRepeatedCall(calls: List<AgentToolCall>): AgentToolCall? {
+            if (config.maxConsecutiveIdenticalCalls <= 0) return null
+            for (call in calls) {
+                val signature = callSignature(call)
+                if (signature == lastCallSignature) {
+                    consecutiveIdenticalCalls++
+                } else {
+                    lastCallSignature = signature
+                    consecutiveIdenticalCalls = 1
+                }
+                if (consecutiveIdenticalCalls >= config.maxConsecutiveIdenticalCalls) return call
+            }
+            return null
+        }
+
         for (step in 1..config.maxSteps) {
             if (compactHistoryIfNeeded()) break
 
@@ -166,19 +283,13 @@ object AgentEngine {
                 accumulatedAnswerParts.toString() + "\n"
             } else ""
 
-            // onToken передаётся явно: trailing lambda привязалась бы к isCancelled.
-            val outcome = modelClient.stream(
+            // onToken передаётся внутри streamModel явно, чтобы trailing lambda
+            // не привязалась к isCancelled.
+            val outcome = streamModel(
                 messages = session.history(),
                 tools = tools,
-                onToken = { tokenPiece ->
-                    if (!isCancelled()) {
-                        totalTokens++
-                        session.addTokens(1)
-                        stepBuilder.append(tokenPiece)
-                        publishLive(stepBuilder, priorContinuationPrefix)
-                    }
-                },
-                isCancelled = isCancelled
+                builder = stepBuilder,
+                priorContinuationPrefix = priorContinuationPrefix
             )
 
             if (isCancelled()) break
@@ -188,6 +299,10 @@ object AgentEngine {
                 priorContinuationPrefix + stepRaw
             } else {
                 stepRaw
+            }
+            if (tokenLimitReached || tokenBudgetExhausted()) {
+                markTokenLimit()
+                break
             }
 
             val extraction = if (config.agentEnabled && !config.planOnlyMode && !isCancelled()) {
@@ -209,11 +324,48 @@ object AgentEngine {
                 consecutiveRecoveries = 0
                 accumulatedAnswerParts = StringBuilder()
 
+                val repeatedCall = findRepeatedCall(toolCalls)
+                if (repeatedCall != null) {
+                    stopReason = AgentStopReason.REPEATED_CALL
+                    sink.onStatus(
+                        "Агент остановлен: одинаковый вызов '${repeatedCall.tool}' повторяется подряд..."
+                    )
+                    break
+                }
+
                 if (step < config.maxSteps) {
-                    val batch = toolExecutor.executeBatch(
-                        calls = toolCalls,
-                        reasoningText = stepReasoning,
-                        isCancelled = isCancelled
+                    val executedBatch = try {
+                        if (config.toolTimeoutMs > 0 && toolExecutor.timeoutIncludesApproval) {
+                            withTimeoutOrNull(config.toolTimeoutMs) {
+                                toolExecutor.executeBatch(
+                                    calls = toolCalls,
+                                    reasoningText = stepReasoning,
+                                    isCancelled = isCancelled
+                                )
+                            }
+                        } else {
+                            toolExecutor.executeBatch(
+                                calls = toolCalls,
+                                reasoningText = stepReasoning,
+                                isCancelled = isCancelled
+                            )
+                        }
+                    } catch (e: TimeoutCancellationException) {
+                        if (isCancelled()) throw e
+                        null
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (isCancelled()) throw e
+                        AgentToolBatchResult(
+                            observation = toolErrorObservation(
+                                toolCalls,
+                                e.message ?: e.javaClass.simpleName
+                            )
+                        )
+                    }
+                    val batch = executedBatch ?: AgentToolBatchResult(
+                        observation = toolErrorObservation(toolCalls, "Таймаут выполнения batch инструментов")
                     )
                     if (isCancelled()) break
 
@@ -246,6 +398,7 @@ object AgentEngine {
                     continue
                 }
 
+                stopReason = AgentStopReason.STEP_LIMIT
                 if (!config.summarizeOnStepLimit) break
 
                 // Достигнут лимит шагов — просим модель подвести итог вместо резкого обрыва.
@@ -259,22 +412,24 @@ object AgentEngine {
                 if (compactHistoryIfNeeded()) break
                 sink.onStatus("Агент формирует итог...")
                 val summaryBuilder = StringBuilder()
-                modelClient.stream(
+                streamModel(
                     messages = session.history(),
                     tools = emptyList(),
-                    onToken = { piece ->
-                        if (!isCancelled()) {
-                            totalTokens++
-                            session.addTokens(1)
-                            summaryBuilder.append(piece)
-                            publishLive(summaryBuilder, "")
-                        }
-                    },
-                    isCancelled = isCancelled
+                    builder = summaryBuilder,
+                    priorContinuationPrefix = ""
                 )
                 finalStepText = ThoughtParser.cleanStopTokens(summaryBuilder.toString())
+                if (isCancelled()) break
+                if (tokenLimitReached || tokenBudgetExhausted()) {
+                    markTokenLimit()
+                    break
+                }
                 break
             }
+
+            // Между tool call шагами не должно быть «пустого» шага: иначе одинаковые
+            // вызовы формально не считаются consecutive.
+            resetRepeatGuard()
 
             // Инструменты не извлечены — проверяем, не произошла ли ложная остановка
             // (битый <tool_call>, пустой ответ после </think> или обрыв по length).
@@ -319,14 +474,46 @@ object AgentEngine {
                 }
             }
 
+            if (step >= config.maxSteps && stopReason == null) {
+                val parsedFinal = ThoughtParser.parse(stepRaw, isStreaming = false)
+                if (extraction.hadMalformedAttempt || parsedFinal.answerText.isBlank()) {
+                    stopReason = AgentStopReason.STEP_LIMIT
+                }
+            }
             break
         }
+        if (config.maxSteps <= 0 && stopReason == null) {
+            stopReason = AgentStopReason.STEP_LIMIT
+        }
 
+        val cancelled = isCancelled()
+        val cleanFinalText = AgentTools.stripToolCallBlocks(finalStepText)
+        val fallbackText = if (!cancelled && cleanFinalText.isBlank()) {
+            when (stopReason) {
+                AgentStopReason.STEP_LIMIT -> "⚠️ Достигнут лимит шагов агента; запуск остановлен."
+                AgentStopReason.TOKEN_LIMIT -> "⚠️ Достигнут лимит токенов агента; запуск остановлен."
+                AgentStopReason.REPEATED_CALL -> "⚠️ Остановлено: одинаковый вызов инструмента повторяется подряд."
+                null -> ""
+            }
+        } else {
+            ""
+        }
         return AgentRunResult(
-            finalText = session.stepsPrefix() + AgentTools.stripToolCallBlocks(finalStepText),
+            finalText = session.stepsPrefix() + cleanFinalText.ifBlank { fallbackText },
             totalTokens = totalTokens,
             steps = session.steps(),
-            cancelled = isCancelled()
+            cancelled = cancelled,
+            stopReason = if (cancelled) null else stopReason
         )
+    }
+
+    /** Ошибка executor становится наблюдением, чтобы модель могла скорректировать следующий шаг. */
+    private fun toolErrorObservation(calls: List<AgentToolCall>, error: String): String {
+        val message = error.trim().take(1_200).ifBlank { "Неизвестная ошибка инструмента" }
+        return calls.joinToString("\n") { call ->
+            "<tool_result tool=\"${call.tool}\" status=\"error\">\n" +
+                "[Ошибка инструмента] $message\n" +
+                "</tool_result>"
+        }
     }
 }

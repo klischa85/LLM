@@ -63,7 +63,9 @@ data class ModelCapabilities(
     val observationMaxChars: Int? = null,
     val malformedAnswerPreviewChars: Int = 400,
     val notifyObservationStep: Boolean = true,
-    val recovery: RecoveryPrompts = RecoveryPrompts.cloud()
+    val recovery: RecoveryPrompts = RecoveryPrompts.cloud(),
+    /** Общий лимит генерации одного агентного запуска; 0 или отрицательное — без лимита. */
+    val maxRunTokens: Int = 8_192
 )
 
 /**

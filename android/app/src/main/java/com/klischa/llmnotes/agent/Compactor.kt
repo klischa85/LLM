@@ -34,7 +34,9 @@ object Compactor {
     suspend fun compact(
         messages: List<ApiChatMessage>,
         modelClient: ModelClient,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        /** Возвращает false, когда внешний budget токенов исчерпан. */
+        acceptToken: (String) -> Boolean = { true }
     ): CompactionResult {
         val systemMessages = messages.filter { it.role == "system" }
         val conversation = messages.filter { it.role != "system" }
@@ -74,7 +76,7 @@ object Compactor {
                 ),
                 tools = emptyList(),
                 onToken = { piece ->
-                    if (!isCancelled()) {
+                    if (!isCancelled() && acceptToken(piece)) {
                         tokensUsed++
                         summaryBuilder.append(piece)
                     }

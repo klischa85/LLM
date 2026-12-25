@@ -14,6 +14,7 @@ import com.klischa.llmnotes.browser.AgentBrowserEngine
 import com.klischa.llmnotes.security.PermissionGate
 import com.klischa.llmnotes.browser.BrowserSearchEngine
 import org.json.JSONObject
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -927,6 +928,10 @@ ${todoRule}- После получения <tool_result> проанализир�
                     output = "Ошибка: инструмент '${call.tool}' не существует. Доступные: list_dir, read_file, search_files, file_info, mkdir, write_file, edit_file, move_file, delete_file, run_termux, todo_write, browser_search, browser_open, browser_read, browser_click, browser_type, browser_scroll, browser_back, browser_screenshot, browser_eval_js, mcp_call."
                 )
             }
+        } catch (e: CancellationException) {
+            // Timeout/cancellation должны достигать вызывающего контекста, а не
+            // превращаться в обычный tool error и запускать следующий инструмент.
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Ошибка выполнения ${call.tool}: ${e.message}", e)
             AgentToolResult(
