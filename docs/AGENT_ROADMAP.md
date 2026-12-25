@@ -3,8 +3,8 @@
 Документ фиксирует план рефакторинга: превратить приложение из чата с инструментами
 в полноценный агент в духе OpenCode.
 
-**Статус:** Этап 5 выполнен в ветке `arena/4a55fab9-llm` (CI зелёный: подписанный
-release APK собран, run 51723733657); следующий — Этап 6 (устойчивость цикла).
+**Статус:** Этап 6 выполнен в ветке `arena/4a55fab9-llm` (CI зелёный: подписанный
+release APK собран, run 51726171248); следующий — Этап 7 (разбиение UI).
 
 ## 1. Главный вывод
 
@@ -233,3 +233,31 @@ _Критерий: APK собирается в CI, чат работает ка�
 - Проверка: статические assertions, `git diff --check`, баланс скобок и smoke-check
   blacklist; `build-signed` (workflow_dispatch) зелёный, run `51723733657`, signed
   release APK собран и сертификат проверен. Локальной Android toolchain в песочнице нет.
+
+
+### Этап 6 — устойчивость цикла (ветка `arena/4a55fab9-llm`)
+
+- В `AgentEngineConfig` добавлены общий лимит токенов запуска, порог одинаковых
+  вызовов и таймаут инструмента. Существующий `maxSteps = 20` сохранён; cloud run
+  budget — 8192 токена, local GGUF — 4096. Обычный чат вне агентного цикла лимит
+  токенов не получает.
+- Token budget accounting общий для основных шагов, итогового summary и компакции.
+  `Compactor.compact` получил `acceptToken`, поэтому принятые куски учитываются один
+  раз, а остановка по лимиту не помечается как отмена пользователем. `AgentRunResult`
+  содержит `stopReason` (`STEP_LIMIT`, `TOKEN_LIMIT`, `REPEATED_CALL`) и UI показывает
+  причину; при пустом ответе добавляется понятный fallback.
+- Repeat guard останавливает запуск до выполнения batch, если одинаковый вызов
+  (`tool` + JSON аргументов) повторяется третье раз подряд. Таким образом третий
+  side effect невозможен; разные вызовы и recovery-шаги не считаются consecutive.
+- Таймаут фактического выполнения инструмента реализован и в engine, и в
+  `ViewModel` для каждого вызова. Интерактивное ожидание approval не входит в
+  таймаут; собственный `timeout_sec` Termux сохраняется с небольшим запасом guard.
+  Timeout и не-cancellation исключения становятся `AgentToolResult(ok=false)` и
+  попадают в observation/step log, а модель может скорректировать следующий шаг.
+- `AgentTools.execute` не проглатывает `CancellationException`; `activeToolStatus`
+  сбрасывается в `finally`. Local GGUF дополнительно вызывает `stopGeneration()`
+  при cancellation, чтобы native generate действительно останавливалась. Отдельный
+  WebView tool-loop и его политика не изменены.
+- Проверка: статические assertions, `git diff --check` и баланс скобок; `build-signed`
+  (workflow_dispatch) зелёный, run `51726171248`, signed release APK собран и
+  сертификат проверен. Локальной Android toolchain в песочнице нет.
