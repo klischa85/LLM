@@ -86,6 +86,14 @@ fun ChatScreen(
     }
 
     // Диалог настройки Режима Агента (файлы телефона и Termux RUN_COMMAND)
+    // Persistent todo list for the currently selected chat.
+    if (uiState.isTodoSheetVisible) {
+        TodoSheet(
+            todos = uiState.todos,
+            onDismiss = { viewModel.setTodoSheetVisible(false) }
+        )
+    }
+
     if (uiState.isAgentDialogVisible) {
         AgentSettingsDialog(
             uiState = uiState,
@@ -273,6 +281,10 @@ fun ChatScreen(
                         }
                     },
                     actions = {
+                        IconButton(onClick = { viewModel.setTodoSheetVisible(true) }) {
+                            Text(text = "✅", fontSize = 16.sp)
+                        }
+
                         // Настройки режима агента (файлы на телефоне и Termux)
                         IconButton(onClick = { viewModel.setAgentDialogVisible(true) }) {
                             Surface(

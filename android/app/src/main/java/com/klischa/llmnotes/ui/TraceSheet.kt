@@ -157,6 +157,7 @@ private fun AgentStepItemCard(
         else -> String.format(Locale.US, "%.1f с", step.durationMs / 1000f)
     }
     val stepNumber = if (step.modelStep > 0) step.modelStep else step.index
+    val toolLabel = if (step.tool == "model") "LLM" else step.tool
     val tokensLabel = step.tokens?.toString() ?: "—"
     val durationText = durationLabel ?: "—"
 
@@ -189,7 +190,7 @@ private fun AgentStepItemCard(
                         shape = RoundedCornerShape(4.dp)
                     ) {
                         Text(
-                            text = step.tool,
+                            text = toolLabel,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.SemiBold,

@@ -283,6 +283,7 @@ object AgentEngine {
             // Compaction has its own model calls; only tokens from this model turn
             // are attributed to the tool calls produced by that turn.
             val tokensBeforeModelStep = totalTokens
+            val modelStepStartedAt = System.currentTimeMillis()
             val stepBuilder = StringBuilder()
             val priorContinuationPrefix = if (accumulatedAnswerParts.isNotEmpty()) {
                 accumulatedAnswerParts.toString() + "\n"
@@ -297,6 +298,7 @@ object AgentEngine {
                 priorContinuationPrefix = priorContinuationPrefix
             )
             val modelStepTokens = (totalTokens - tokensBeforeModelStep).coerceAtLeast(0)
+            val modelStepDurationMs = System.currentTimeMillis() - modelStepStartedAt
 
             if (isCancelled()) break
 
@@ -325,8 +327,30 @@ object AgentEngine {
                 else -> emptyList()
             }
 
+            val parsedStepForTrace = ThoughtParser.parse(stepRaw, isStreaming = false)
+            val stepReasoning = parsedStepForTrace.thinkingText.orEmpty()
+            if (config.agentEnabled) {
+                val modelSummary = if (toolCalls.isEmpty()) {
+                    "Модельный шаг $step: ответ получен"
+                } else {
+                    "Модельный шаг $step: ${toolCalls.size} вызов(ов) инструмента"
+                }
+                session.addStep(
+                    com.klischa.llmnotes.AgentStepLog(
+                        index = session.steps().size + 1,
+                        tool = "model",
+                        status = "ok",
+                        summary = modelSummary,
+                        output = parsedStepForTrace.answerText.ifBlank { stepRaw }.take(4000),
+                        durationMs = modelStepDurationMs,
+                        reasoning = stepReasoning,
+                        tokens = modelStepTokens,
+                        modelStep = step
+                    )
+                )
+            }
+
             if (toolCalls.isNotEmpty()) {
-                val stepReasoning = ThoughtParser.parse(stepRaw, isStreaming = false).thinkingText.orEmpty()
                 consecutiveRecoveries = 0
                 accumulatedAnswerParts = StringBuilder()
 
@@ -422,17 +446,35 @@ object AgentEngine {
                 if (compactHistoryIfNeeded()) break
                 sink.onStatus("Агент формирует итог...")
                 val summaryBuilder = StringBuilder()
+                val summaryTokensBefore = totalTokens
+                val summaryStartedAt = System.currentTimeMillis()
                 streamModel(
                     messages = session.history(),
                     tools = emptyList(),
                     builder = summaryBuilder,
                     priorContinuationPrefix = ""
                 )
+                val summaryTokens = (totalTokens - summaryTokensBefore).coerceAtLeast(0)
+                val summaryDurationMs = System.currentTimeMillis() - summaryStartedAt
                 finalStepText = ThoughtParser.cleanStopTokens(summaryBuilder.toString())
                 if (isCancelled()) break
                 if (tokenLimitReached || tokenBudgetExhausted()) {
                     markTokenLimit()
                     break
+                }
+                if (config.agentEnabled) {
+                    session.addStep(
+                        com.klischa.llmnotes.AgentStepLog(
+                            index = session.steps().size + 1,
+                            tool = "model",
+                            status = "ok",
+                            summary = "Итоговый summary после лимита шагов ($step)",
+                            output = finalStepText.take(4000),
+                            durationMs = summaryDurationMs,
+                            tokens = summaryTokens,
+                            modelStep = step
+                        )
+                    )
                 }
                 break
             }
@@ -444,7 +486,7 @@ object AgentEngine {
             // Инструменты не извлечены — проверяем, не произошла ли ложная остановка
             // (битый <tool_call>, пустой ответ после </think> или обрыв по length).
             if (config.agentEnabled && !isCancelled() && step < config.maxSteps) {
-                val parsedStep = ThoughtParser.parse(stepRaw, isStreaming = false)
+                val parsedStep = parsedStepForTrace
 
                 if (extraction.hadMalformedAttempt &&
                     consecutiveRecoveries < config.maxConsecutiveRecoveries

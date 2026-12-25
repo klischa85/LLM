@@ -20,6 +20,7 @@ import com.klischa.llmnotes.api.ApiChatMessage
 import com.klischa.llmnotes.api.LLMProviderType
 import com.klischa.llmnotes.api.OpenCodeClient
 import com.klischa.llmnotes.browser.AgentBrowserEngine
+import com.klischa.llmnotes.data.TodoItem
 import com.klischa.llmnotes.llm.ModelClient
 import com.klischa.llmnotes.llm.ModelClientFactory
 import com.klischa.llmnotes.llm.ModelReadiness
@@ -129,6 +130,9 @@ data class UiState(
     val skillStatusMessage: String = "",
     // Очередь дополнений во время генерации ответа (не перебивает текущий ответ)
     val queuedFollowUps: List<QueuedFollowUp> = emptyList(),
+    /** Persistent todo snapshot for the currently selected chat. */
+    val todos: List<TodoItem> = emptyList(),
+    val isTodoSheetVisible: Boolean = false,
     val systemPrompt: String = SystemPromptPreset.UNIVERSAL.prompt,
     val isSystemPromptExpanded: Boolean = false,
     val statusMessage: String = "Выберите модель GGUF в памяти смартфона",
@@ -1036,6 +1040,15 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(isProviderDialogVisible = visible) }
     }
 
+    fun setTodoSheetVisible(visible: Boolean) {
+        val chatId = _uiState.value.currentChatId
+        val todos = if (visible && chatId.isNotBlank()) dbHelper.getTodos(chatId) else _uiState.value.todos
+        _uiState.update { it.copy(todos = todos, isTodoSheetVisible = visible) }
+    }
+
+    private fun todoSnapshot(chatId: String): List<TodoItem> =
+        if (chatId.isBlank()) emptyList() else dbHelper.getTodos(chatId)
+
     private fun loadChatSessions() {
         val sessions = dbHelper.getAllSessions()
         if (sessions.isEmpty()) {
@@ -1045,7 +1058,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     currentChatId = newId,
                     chatSessions = listOf(newSession),
-                    messages = emptyList()
+                    messages = emptyList(),
+                    todos = emptyList()
                 )
             }
         } else {
@@ -1055,7 +1069,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     currentChatId = current.id,
                     chatSessions = sessions,
-                    messages = msgs
+                    messages = msgs,
+                    todos = todoSnapshot(current.id)
                 )
             }
         }
@@ -1073,6 +1088,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 currentChatId = newId,
                 chatSessions = updatedList,
                 messages = emptyList(),
+                todos = emptyList(),
                 queuedFollowUps = emptyList(),
                 statusMessage = if (it.isReadyToChat) "Новый диалог создан" else buildIdleStatus(it)
             )
@@ -1089,6 +1105,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 currentChatId = chatId,
                 messages = msgs,
+                todos = todoSnapshot(chatId),
                 queuedFollowUps = emptyList(),
                 statusMessage = if (it.isReadyToChat) "Диалог загружен" else buildIdleStatus(it)
             )
@@ -1113,6 +1130,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                     currentChatId = nextSession.id,
                     chatSessions = sessions,
                     messages = msgs,
+                    todos = todoSnapshot(nextSession.id),
                     queuedFollowUps = if (wasActive) emptyList() else it.queuedFollowUps
                 )
             }
@@ -1991,7 +2009,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 val refreshedSessions = dbHelper.getAllSessions()
 
                 val fileNote = if (loadedLocalFiles.isNotEmpty()) " (файлы: ${loadedLocalFiles.joinToString()})" else ""
-                val stepsNote = if (result.steps.isNotEmpty()) " • действий: ${result.steps.size}" else ""
+                val actionsCount = result.steps.count { it.tool != "model" }
+                val stepsNote = if (actionsCount > 0) " • действий: $actionsCount" else ""
                 val doneStatus = if (result.cancelled) {
                     "Генерация остановлена пользователем"
                 } else {
@@ -2221,8 +2240,12 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 val elapsedMs = System.currentTimeMillis() - t0
                 session.addToolResult(res)
                 if (call.tool == "todo_write" && res.ok) {
-                    // Следующий модельный шаг получит уже обновлённый системный todo-блок.
-                    session.setTodos(dbHelper.getTodos(chatId))
+                    // Следующий модельный шаг и TodoSheet получают один актуальный snapshot.
+                    val updatedTodos = dbHelper.getTodos(chatId)
+                    session.setTodos(updatedTodos)
+                    if (_uiState.value.currentChatId == chatId) {
+                        _uiState.update { it.copy(todos = updatedTodos) }
+                    }
                 }
 
                 if (!res.imageDataUrl.isNullOrBlank()) {
@@ -2339,6 +2362,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     chatSessions = refreshed,
                     messages = emptyList(),
+                    todos = emptyList(),
                     queuedFollowUps = emptyList(),
                     statusMessage = if (it.isReadyToChat) "Диалог очищен" else buildIdleStatus(it)
                 )
@@ -2347,6 +2371,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     messages = emptyList(),
+                    todos = emptyList(),
                     queuedFollowUps = emptyList(),
                     statusMessage = if (it.isReadyToChat) "Диалог очищен" else buildIdleStatus(it)
                 )
