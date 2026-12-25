@@ -2155,7 +2155,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         AgentStopReason.STEP_LIMIT -> "Достигнут лимит шагов агента."
                         null -> "Готово."
                     }
-                    "$reason Токенов: ${result.totalTokens} (~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
+                    "$reason Токенов: ~${result.totalTokens} (~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
                 }
 
                 _uiState.update { current ->
@@ -2169,6 +2169,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         pendingToolApproval = null,
                         activeToolStatus = null,
                         statusMessage = doneStatus,
+                        totalTokensGenerated = result.totalTokens,
                         tokensPerSecond = finalSpeed,
                         generationTimeSeconds = totalElapsed
                     )

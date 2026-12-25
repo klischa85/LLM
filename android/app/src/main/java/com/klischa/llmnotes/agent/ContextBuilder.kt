@@ -39,7 +39,12 @@ object ContextBuilder {
      * estimate above, which also includes message overhead.
      */
     fun estimateOpenCodeTextTokens(text: String): Long =
-        Math.round(text.length.toDouble() / CHARS_PER_TOKEN).toLong().coerceAtLeast(0L)
+        estimateTextTokens(text.length.toLong())
+
+    /** Estimates tokens from a UTF-16 code-unit count without rebuilding the text. */
+    fun estimateTextTokens(charCount: Long): Long =
+        Math.round(charCount.coerceAtLeast(0L).toDouble() / CHARS_PER_TOKEN)
+            .coerceAtLeast(0L)
 
     /** Estimate one simplified provider message, including OpenCode's media allowances. */
     fun estimateOpenCodeMessageTokens(message: ApiChatMessage): Long {

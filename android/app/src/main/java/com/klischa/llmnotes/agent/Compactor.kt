@@ -120,6 +120,7 @@ object Compactor {
             )
         )
         val summaryBuilder = StringBuilder()
+        val summaryTokens = GeneratedTokenCounter()
         var tokensUsed = 0
         var generatedSummary: String? = null
         val maxTokens = openCodeLimits?.let {
@@ -145,7 +146,8 @@ object Compactor {
                 tools = emptyList(),
                 onToken = { piece ->
                     if (!isCancelled() && acceptToken(piece)) {
-                        tokensUsed++
+                        summaryTokens.add(piece)
+                        tokensUsed = summaryTokens.value
                         summaryBuilder.append(piece)
                     }
                 },

@@ -156,6 +156,7 @@ object AgentEngine {
             emptyList()
         }
         val startTime = System.currentTimeMillis()
+        val generatedTokens = GeneratedTokenCounter()
         var totalTokens = 0
         var finalStepText = ""
         var accumulatedAnswerParts = StringBuilder()
@@ -180,15 +181,20 @@ object AgentEngine {
         fun generationCancelled(): Boolean =
             isCancelled() || tokenLimitReached || tokenBudgetExhausted()
 
-        /** Учитывает один принятый кусок токена и возвращает false после исчерпания лимита. */
-        fun accountToken(): Boolean {
+        /**
+         * Учитывает принятый текстовый кусок по длине всего сгенерированного текста.
+         * Один callback может содержать несколько токенов, поэтому счётчик
+         * не увеличивается на 1 за каждый callback.
+         */
+        fun accountToken(tokenPiece: String): Boolean {
             if (isCancelled() || tokenLimitReached) return false
             if (tokenBudgetExhausted()) {
                 markTokenLimit()
                 return false
             }
-            totalTokens++
-            session.addTokens(1)
+            val addedTokens = generatedTokens.add(tokenPiece)
+            totalTokens = generatedTokens.value
+            session.addTokens(addedTokens)
             if (tokenBudgetExhausted()) markTokenLimit()
             return true
         }
@@ -231,7 +237,7 @@ object AgentEngine {
                 messages = historyForBudget,
                 modelClient = modelClient,
                 isCancelled = { generationCancelled() },
-                acceptToken = { accountToken() },
+                acceptToken = { piece -> accountToken(piece) },
                 openCodeLimits = openCodeLimits,
             )
             // Принятые куски уже учтены accountToken; tokensUsed не прибавляем повторно.
@@ -286,7 +292,7 @@ object AgentEngine {
                     messages = messages,
                     tools = tools,
                     onToken = { tokenPiece ->
-                        if (accountToken()) {
+                        if (accountToken(tokenPiece)) {
                             builder.append(tokenPiece)
                             publishLive(builder, priorContinuationPrefix)
                         }
