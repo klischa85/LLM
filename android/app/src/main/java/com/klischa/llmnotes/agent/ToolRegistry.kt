@@ -103,6 +103,56 @@ object ToolRegistry {
             exampleArgs = JSONObject().apply { put("path", "/sdcard/Download/file.txt") }
         ),
         ToolDefinition(
+            name = "todo_write",
+            description = "Заменить текущий список задач чата полным списком. Используй для планирования и смены статусов; каждый элемент имеет title и необязательные id/status.",
+            parameters = schema(
+                mapOf(
+                    "todos" to JSONObject().apply {
+                        put("type", "array")
+                        put("description", "Полный новый список задач в желаемом порядке")
+                        put(
+                            "items",
+                            JSONObject().apply {
+                                put("type", "object")
+                                put(
+                                    "properties",
+                                    JSONObject().apply {
+                                        put("id", str("Стабильный ID элемента; если не указан, создаётся автоматически"))
+                                        put("title", str("Краткое описание задачи"))
+                                        put(
+                                            "status",
+                                            enumStr(
+                                                "Статус задачи",
+                                                listOf("pending", "in_progress", "done"),
+                                                "pending"
+                                            )
+                                        )
+                                    }
+                                )
+                                put("required", JSONArray(listOf("title")))
+                                put("additionalProperties", false)
+                            }
+                        )
+                    }
+                ),
+                required = listOf("todos")
+            ),
+            required = listOf("todos"),
+            risk = ToolRisk.WRITE,
+            exampleArgs = JSONObject().apply {
+                put(
+                    "todos",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("id", "task-1")
+                            put("title", "Проверить файл")
+                            put("status", "in_progress")
+                        }
+                    )
+                )
+            }
+        ),
+        ToolDefinition(
             name = "mkdir",
             description = "Создать папку (включая вложенные).",
             parameters = schema(mapOf("path" to str("Путь новой папки")), required = listOf("path")),
@@ -362,9 +412,10 @@ object ToolRegistry {
      * Номерованный список инструментов для системного промпта текстового протокола,
      * сгенерированный из реестра (группы: файлы/Termux и браузер).
      */
-    fun promptSection(): String {
-        val fileTools = all.filter { !it.name.startsWith("browser_") }
-        val browserTools = all.filter { it.name.startsWith("browser_") }
+    fun promptSection(includeTodoWrite: Boolean = true): String {
+        val source = if (includeTodoWrite) all else all.filter { it.name != "todo_write" }
+        val fileTools = source.filter { !it.name.startsWith("browser_") }
+        val browserTools = source.filter { it.name.startsWith("browser_") }
         fun render(tools: List<ToolDefinition>, startIndex: Int): String = buildString {
             tools.forEachIndexed { i, def ->
                 append("${startIndex + i}. ${def.name} — ${def.description}\n")

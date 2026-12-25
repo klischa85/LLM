@@ -1781,12 +1781,17 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 ""
             }
 
+            val initialTodos = if (agentEnabled) dbHelper.getTodos(currentChatId) else emptyList()
             val agentPrompt = if (agentEnabled) {
                 val tStatus = TermuxBridge.checkStatus(getApplication())
                 if (isActiveEpoch()) {
                     _uiState.update { it.copy(termuxStatus = tStatus) }
                 }
-                AgentTools.buildAgentSystemPrompt(tStatus, stateSnapshot.browserSearchEngine)
+                AgentTools.buildAgentSystemPrompt(
+                    termuxStatus = tStatus,
+                    searchEngine = stateSnapshot.browserSearchEngine,
+                    todos = initialTodos
+                )
             } else {
                 ""
             }
@@ -1863,6 +1868,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
             val maxSteps = if (agentEnabled) MAX_AGENT_STEPS else 1
             val session = AgentSession()
+            session.initTodos(initialTodos)
             val isCancelledCheck: () -> Boolean =
                 { isRemoteCancelled || isLocalCancelled || !isActiveEpoch() }
             val cap = modelClient.capabilities
@@ -1921,6 +1927,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 ): AgentToolBatchResult {
                     return executeAgentToolCalls(
                         session = session,
+                        chatId = currentChatId,
                         calls = calls,
                         confirmMode = activeConfirmMode,
                         assistantMsgId = assistantMsgId,
@@ -2022,6 +2029,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun executeAgentToolCalls(
         session: AgentSession,
+        chatId: String,
         calls: List<AgentToolCall>,
         confirmMode: AgentConfirmationMode,
         assistantMsgId: String,
@@ -2092,9 +2100,13 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val t0 = System.currentTimeMillis()
-            val res = AgentTools.execute(getApplication(), call)
+            val res = AgentTools.execute(getApplication(), call, chatId = chatId)
             val elapsedMs = System.currentTimeMillis() - t0
             session.addToolResult(res)
+            if (call.tool == "todo_write" && res.ok) {
+                // Следующий модельный шаг получит уже обновлённый системный todo-блок.
+                session.setTodos(dbHelper.getTodos(chatId))
+            }
 
             if (!res.imageDataUrl.isNullOrBlank()) {
                 capturedImages.add(res.imageDataUrl)

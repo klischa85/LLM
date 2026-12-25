@@ -4,8 +4,12 @@ import android.content.Context
 import android.media.MediaScannerConnection
 import android.os.Environment
 import android.util.Log
+import com.klischa.llmnotes.agent.TodoPrompt
 import com.klischa.llmnotes.agent.ToolRegistry
 import com.klischa.llmnotes.agent.ToolRisk
+import com.klischa.llmnotes.data.ChatDatabaseHelper
+import com.klischa.llmnotes.data.TodoItem
+import com.klischa.llmnotes.data.TodoStatus
 import com.klischa.llmnotes.browser.AgentBrowserEngine
 import com.klischa.llmnotes.browser.BrowserSearchEngine
 import org.json.JSONObject
@@ -13,6 +17,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 enum class AgentConfirmationMode(val title: String, val subtitle: String) {
     CONFIRM_DESTRUCTIVE(
@@ -127,9 +132,16 @@ object AgentTools {
      */
     fun buildAgentSystemPrompt(
         termuxStatus: TermuxStatus,
-        searchEngine: BrowserSearchEngine = BrowserSearchEngine.DUCKDUCKGO
+        searchEngine: BrowserSearchEngine = BrowserSearchEngine.DUCKDUCKGO,
+        todos: List<TodoItem> = emptyList(),
+        includeTodoWrite: Boolean = true
     ): String {
         val rootPath = storageRootCanonical()
+        val todoRule = if (includeTodoWrite) {
+            "- Для планирования и изменения статусов используй todo_write; передавай полный список задач, а не только изменённый элемент.\n"
+        } else {
+            ""
+        }
         val termuxNote = when {
             termuxStatus.isInstalled && termuxStatus.hasRunPermission ->
                 "Termux установлен и готов к выполнению bash/python/git-команд через инструмент run_termux."
@@ -148,7 +160,9 @@ object AgentTools {
 {"tool": "имя_инструмента", "args": { ... }}
 </tool_call>
 
-${ToolRegistry.promptSection()}
+${ToolRegistry.promptSection(includeTodoWrite)}
+
+${if (includeTodoWrite) TodoPrompt.section(todos) else ""}
 
         Правила работы агента:
 - Если пользователь просит найти информацию в интернете, открыть сайт, проверить новости/цены/документацию или выполнить действие на сайте — СРАЗУ используй инструменты browser_search / browser_open / browser_click / browser_type / browser_read, а не отвечай «у меня нет доступа в интернет».
@@ -156,7 +170,7 @@ ${ToolRegistry.promptSection()}
 - Если сайт требует вход в аккаунт или капчу, сообщи пользователю, что он может нажать «🌐 Браузер» в приложении, пройти проверку вручную, и затем продолжить.
 - Если пользователь просит создать, прочитать, изменить, найти или удалить файл, либо выполнить команду — СРАЗУ вызывай нужный инструмент через <tool_call>.
 - Перед edit_file сначала прочитай файл через read_file, чтобы old_text совпал точно.
-- После получения <tool_result> проанализируй результат и либо сделай следующий шаг, либо дай пользователю понятный итоговый ответ на русском языке (со ссылками на источники, если использовался браузер).
+${todoRule}- После получения <tool_result> проанализируй результат и либо сделай следующий шаг, либо дай пользователю понятный итоговый ответ на русском языке (со ссылками на источники, если использовался браузер).
 - Если пользователь отклонил операцию ([Отклонено пользователем]), уважай его решение и не повторяй то же действие без новой просьбы.
         """.trimIndent()
     }
@@ -495,6 +509,21 @@ ${ToolRegistry.promptSection()}
                 if (a.optBoolean("content_search", false)) append("\nПоиск по содержимому: да")
             }
             "file_info", "mkdir" -> "Путь: ${a.optString("path", "")}"
+            "todo_write" -> {
+                val items = a.optJSONArray("todos")
+                if (items == null) "Список задач: (нет массива todos)"
+                else buildString {
+                    append("Задач: ${items.length()}")
+                    for (i in 0 until items.length()) {
+                        val item = items.optJSONObject(i)
+                        if (item != null) {
+                            val title = item.optString("title", "").ifBlank { item.optString("content", "") }
+                            val status = item.optString("status", "pending")
+                            append("\n${i + 1}. [$status] $title")
+                        }
+                    }
+                }
+            }
             "write_file" -> {
                 val p = a.optString("path", "")
                 val content = a.optString("content", "")
@@ -600,6 +629,10 @@ ${ToolRegistry.promptSection()}
             return !McpManager.isReadOnly(serverId, toolName)
         }
         if (mode == AgentConfirmationMode.AUTO) return false
+
+        // todo_write меняет только служебное состояние чата, а не пользовательские файлы.
+        // В обычном режиме агент может обновлять план сам; CONFIRM_ALL по-прежнему спрашивает.
+        if (call.tool == "todo_write") return mode == AgentConfirmationMode.CONFIRM_ALL
 
         // Класс риска берётся из реестра инструментов (единственный источник правды).
         if (ToolRegistry.riskOf(call.tool) == ToolRisk.READ_ONLY) return false
@@ -792,9 +825,10 @@ ${ToolRegistry.promptSection()}
     /**
      * Выполняет один инструмент агента и возвращает структурированный результат.
      */
-    suspend fun execute(context: Context, call: AgentToolCall): AgentToolResult {
+    suspend fun execute(context: Context, call: AgentToolCall, chatId: String = ""): AgentToolResult {
         return try {
             when (call.tool) {
+                "todo_write" -> execTodoWrite(context, call.args, chatId)
                 "list_dir" -> execListDir(call.args)
                 "read_file" -> execReadFile(context, call.args)
                 "search_files" -> execSearchFiles(call.args)
@@ -819,7 +853,7 @@ ${ToolRegistry.promptSection()}
                     tool = call.tool,
                     ok = false,
                     summary = "Неизвестный инструмент '${call.tool}'",
-                    output = "Ошибка: инструмент '${call.tool}' не существует. Доступные: list_dir, read_file, search_files, file_info, mkdir, write_file, edit_file, move_file, delete_file, run_termux, browser_search, browser_open, browser_read, browser_click, browser_type, browser_scroll, browser_back, browser_screenshot, browser_eval_js, mcp_call."
+                    output = "Ошибка: инструмент '${call.tool}' не существует. Доступные: list_dir, read_file, search_files, file_info, mkdir, write_file, edit_file, move_file, delete_file, run_termux, todo_write, browser_search, browser_open, browser_read, browser_click, browser_type, browser_scroll, browser_back, browser_screenshot, browser_eval_js, mcp_call."
                 )
             }
         } catch (e: Exception) {
@@ -830,6 +864,75 @@ ${ToolRegistry.promptSection()}
                 summary = "Ошибка ${call.tool}: ${e.message}",
                 output = "Ошибка при выполнении ${call.tool}: ${e.message}"
             )
+        }
+    }
+
+    /** Атомарно заменяет todo чата; список сначала полностью валидируется. */
+    private fun execTodoWrite(context: Context, args: JSONObject, chatId: String): AgentToolResult {
+        if (chatId.isBlank()) {
+            return AgentToolResult(
+                tool = "todo_write",
+                ok = false,
+                summary = "todo_write: не задан chatId",
+                output = "Не удалось обновить список задач: контекст чата не задан."
+            )
+        }
+
+        val rawTodosValue = args.opt("todos")
+        val rawTodos = when (rawTodosValue) {
+            is org.json.JSONArray -> rawTodosValue
+            is String -> org.json.JSONArray(rawTodosValue)
+            else -> throw IllegalArgumentException("todo_write требует массив todos")
+        }
+        if (rawTodos.length() > 100) {
+            throw IllegalArgumentException("В списке задач не более 100 элементов")
+        }
+
+        val helper = ChatDatabaseHelper(context)
+        try {
+            val now = System.currentTimeMillis()
+            val seenIds = mutableSetOf<String>()
+            val parsed = mutableListOf<TodoItem>()
+            for (index in 0 until rawTodos.length()) {
+                val item = rawTodos.optJSONObject(index)
+                    ?: throw IllegalArgumentException("Элемент todos[$index] должен быть объектом")
+                val title = item.optString("title", "")
+                    .ifBlank { item.optString("content", "") }
+                    .ifBlank { item.optString("text", "") }
+                    .trim()
+                if (title.isBlank()) {
+                    throw IllegalArgumentException("В todos[$index] пустой title")
+                }
+                if (title.length > 1000) {
+                    throw IllegalArgumentException("Заголовок задачи слишком длинный (максимум 1000 символов)")
+                }
+                val id = item.optString("id", "").trim().ifEmpty { UUID.randomUUID().toString() }
+                if (!seenIds.add(id)) {
+                    throw IllegalArgumentException("ID задачи '$id' указан дважды")
+                }
+                val statusRaw = item.optString("status", TodoStatus.PENDING.wireValue)
+                val status = TodoStatus.fromWire(statusRaw)
+                    ?: throw IllegalArgumentException("Неизвестный status '$statusRaw' в todos[$index]")
+                parsed.add(
+                    TodoItem(
+                        id = id,
+                        title = title,
+                        status = status,
+                        position = index,
+                        updatedAt = now
+                    )
+                )
+            }
+
+            helper.replaceTodos(chatId, parsed)
+            return AgentToolResult(
+                tool = "todo_write",
+                ok = true,
+                summary = "Список задач обновлён (${parsed.size})",
+                output = TodoPrompt.section(parsed)
+            )
+        } finally {
+            helper.close()
         }
     }
 

@@ -31,7 +31,13 @@ fun buildDeepSeekSystemPrefix(
     termuxStatus: TermuxStatus,
     searchEngine: BrowserSearchEngine
 ): String {
-    val agentBlock = AgentTools.buildAgentSystemPrompt(termuxStatus, searchEngine)
+    // В веб-tool-loop нет chatId для персистентного todo; Этап 3 включает его
+    // только в нативном AgentEngine, чтобы не обещать недоступный инструмент.
+    val agentBlock = AgentTools.buildAgentSystemPrompt(
+        termuxStatus = termuxStatus,
+        searchEngine = searchEngine,
+        includeTodoWrite = false
+    )
     val skillsBlock = if (skillsEnabled) {
         SkillManager.resolveSkillsForPrompt(
             allSkills = skills,

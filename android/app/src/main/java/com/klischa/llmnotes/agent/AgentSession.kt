@@ -5,6 +5,7 @@ import com.klischa.llmnotes.AgentToolCall
 import com.klischa.llmnotes.AgentToolResult
 import com.klischa.llmnotes.ThoughtParser
 import com.klischa.llmnotes.api.ApiChatMessage
+import com.klischa.llmnotes.data.TodoItem
 
 /**
  * Потокобезопасное состояние одного запуска агента (Этап 0).
@@ -14,7 +15,8 @@ import com.klischa.llmnotes.api.ApiChatMessage
  *
  * В отличие от прежнего плоского списка сообщений в SQLite, сессия теперь хранит
  * и историю диалога в формате [ApiChatMessage] (общая для облачного и локального
- * контуров) и счётчики использования. Todo и персистентность сессии — Этап 3.
+ * контуров), счётчики использования и список задач. Персистентность todo
+ * находится в ChatDatabaseHelper, а здесь хранится рабочий снимок для цикла.
  */
 class AgentSession {
     private val lock = Any()
@@ -22,6 +24,7 @@ class AgentSession {
     private val toolCalls = ArrayList<AgentToolCall>()
     private val toolResults = ArrayList<AgentToolResult>()
     private val history = ArrayList<ApiChatMessage>()
+    private val todos = ArrayList<TodoItem>()
     private var totalTokens = 0
 
     val startedAtMillis: Long = System.currentTimeMillis()
@@ -75,6 +78,38 @@ class AgentSession {
         }
     }
 
+    /** Начальный снимок задач; системный блок уже собран вызывающей стороной. */
+    fun initTodos(items: List<TodoItem>) {
+        synchronized(lock) {
+            todos.clear()
+            todos.addAll(items)
+        }
+    }
+
+    /**
+     * Обновляет задачи и тот же системный блок в истории, чтобы следующий шаг
+     * модели видел актуальный план, а не список до todo_write.
+     */
+    fun setTodos(items: List<TodoItem>) {
+        synchronized(lock) {
+            todos.clear()
+            todos.addAll(items)
+            val systemIndex = history.indexOfLast {
+                it.role == "system" && it.content.contains(TodoPrompt.START_MARKER)
+            }
+            if (systemIndex >= 0) {
+                val systemMessage = history[systemIndex]
+                history[systemIndex] = systemMessage.copy(
+                    content = TodoPrompt.replace(systemMessage.content, items)
+                )
+            }
+        }
+    }
+
+    fun todos(): List<TodoItem> = synchronized(lock) {
+        todos.toList()
+    }
+
     fun addTokens(count: Int) {
         if (count <= 0) return
         synchronized(lock) {
@@ -94,6 +129,7 @@ class AgentSession {
             toolCalls.clear()
             toolResults.clear()
             history.clear()
+            todos.clear()
             totalTokens = 0
         }
     }
@@ -103,6 +139,6 @@ class AgentSession {
 
     val isEmpty: Boolean
         get() = synchronized(lock) {
-            stepLog.isEmpty() && toolCalls.isEmpty() && toolResults.isEmpty()
+            stepLog.isEmpty() && toolCalls.isEmpty() && toolResults.isEmpty() && todos.isEmpty()
         }
 }
