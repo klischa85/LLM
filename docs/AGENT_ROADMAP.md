@@ -3,11 +3,10 @@
 Документ фиксирует план рефакторинга: превратить приложение из чата с инструментами
 в полноценный агент в духе OpenCode.
 
-**Статус:** Этапы 6–8 выполнены в ветке `arena/4a55fab9-llm`. Структурный перенос
-UI Этапа 7 завершён (CI зелёный, run 51727176992); `TodoSheet` как новый UI не
-добавлялся, поскольку в исходном интерфейсе его не было. Панель трейса Этапа 8
-показывает шаг, инструмент, аргументы, время, токены и результат (CI зелёный,
-run 51729362192). Следующий этап — Этап 9 (plan/build и субагенты).
+**Статус:** Этапы 6–8 выполнены в ветке `arena/4a55fab9-llm`. Stage 9 follow-up
+`aea7f26` завершает formal PLAN/BUILD modes и isolation policy для субагентов;
+signed CI зелёный (run 51747775737). Структурный перенос UI Этапа 7 и панель
+трейса Этапа 8 сохранены. Device runtime test не выполнялся.
 
 ## 1. Главный вывод
 
@@ -306,3 +305,33 @@ _Критерий: APK собирается в CI, чат работает ка�
   (workflow_dispatch) зелёный, run `51729362192`, job `159914529399`; signed
   release APK собран и сертификат проверен. Device runtime test не выполнялся;
   локальной Android toolchain в песочнице нет.
+
+
+### Этап 9 — режимы plan/build и субагенты (follow-up `aea7f26`)
+
+- `AgentExecutionMode` стал единым источником режима в `UiState`,
+  `AgentEngineConfig` и проводке запуска. Режим сохраняется в `execution_mode`;
+  прежний `plan_only_mode` используется только как миграционный fallback.
+  Quick Controls переключает Plan/Build, а PLAN явно описывается как режим без
+  инструментов, а не как read-only tool session.
+- `AgentEngine` центрально запрещает native и текстовые вызовы в PLAN. В PLAN не
+  добавляются BUILD agent prompt, MCP prompt и native tool definitions; пустой
+  ответ восстанавливается план-only подсказкой без инструкций вызова инструментов.
+  Отдельный allowlist применяется и к native, и к extracted calls. Запрещённые
+  вызовы не передаются executor, а фиксируются в trace со статусом `denied`.
+- `delegate_task` запускает специализированного subagent с обязательным
+  подтверждением родителя. Subagent получает только `list_dir`, `read_file`,
+  `search_files`, `file_info` и MCP с `readOnlyHint=true`; запись, todo, браузер,
+  Termux, nested delegation и неизвестные инструменты запрещены. Textual protocol
+  и read-only MCP prompt явно описаны; parent chatId не передаётся в
+  isolated executor, поэтому todo родителя нельзя изменить даже при bypass policy.
+- Сохранены лимиты subagent: 3 model steps, 60 секунд на run и 15 секунд на
+  инструмент. Stage 8 trace сохраняет modelStep/tokens и denial observations;
+  Stage 7/8 TodoSheet и персистентный snapshot todo не изменены.
+- Отдельный DeepSeek WebView loop также honors PLAN: hidden exchange не запускает
+  tool loop, full-screen UI скрывает execution path, а `ToolPolicy` возвращает
+  plan-only ответ до parse/retry/execute. BUILD web behavior остаётся прежним.
+- Проверка: `git diff --check`, delimiter checks и static policy assertions;
+  signed `build-signed` (workflow_dispatch) зелёный, run `51747775737`, job
+  `159973408539` (3m41s), APK certificate и artifact steps успешно. Device
+  runtime test не выполнялся; локальной Android toolchain в песочнице нет.
