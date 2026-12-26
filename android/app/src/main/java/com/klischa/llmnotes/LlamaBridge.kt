@@ -31,6 +31,23 @@ object LlamaBridge {
     external fun nativeInit(): Boolean
     // Возвращает пустую строку при успехе, либо текст ошибки от llama.cpp
     external fun nativeLoadModel(modelPath: String, nCtx: Int, nThreads: Int): String
+    /**
+     * Structured native result. [availableRamBytes] comes from
+     * ActivityManager.MemoryInfo.availMem and is required for qwen2moe admission.
+     */
+    external fun nativeLoadModelWithCapabilities(
+        modelPath: String,
+        nCtx: Int,
+        nThreads: Int,
+        availableRamBytes: Long
+    ): String
+    external fun nativePreflightModel(
+        modelPath: String,
+        nCtx: Int,
+        availableRamBytes: Long
+    ): String
+    external fun nativeGetModelStatus(): String
+    external fun nativeGetNativeResourceCount(): Int
     external fun nativeFormatPrompt(systemPrompt: String, userPrompt: String): String
     external fun nativeFormatChat(roles: Array<String>, contents: Array<String>): String
     external fun nativeGenerate(

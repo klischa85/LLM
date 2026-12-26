@@ -30,6 +30,9 @@ endif()
 
 add_library(llama-android SHARED
     llama_jni.cpp
+    gguf_preflight.cpp
+    gguf_preflight.h
+    generation_budget.h
 )
 
 target_include_directories(llama-android PRIVATE

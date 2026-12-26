@@ -1,5 +1,6 @@
 package com.klischa.llmnotes
 
+import android.app.ActivityManager
 import android.app.Application
 import android.content.ContentResolver
 import android.content.Context
@@ -146,6 +147,9 @@ data class UiState(
     val totalTokensGenerated: Int = 0,
     val generationTimeSeconds: Float = 0.0f,
     val allocatedRamMb: Long = 0,
+    /** Metadata returned by the native preflight/loader for the active local model. */
+    val localModelInfo: LocalModelInfo? = null,
+    val localModelErrorCode: String = "",
     val threadCount: Int = 2, // Оптимум 2 ядра Cortex-A76 для Helio G99
     val temperature: Float = 0.6f,
     val topP: Float = 0.9f,
@@ -1260,6 +1264,63 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(temperature = temp) }
     }
 
+    private data class NativeLoadOutcome(
+        val info: LocalModelInfo?,
+        val error: String
+    )
+
+    private fun availableRamBytes(): Long = try {
+        val manager = getApplication<Application>()
+            .getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memoryInfo = ActivityManager.MemoryInfo()
+        manager.getMemoryInfo(memoryInfo)
+        memoryInfo.availMem.coerceAtLeast(0L)
+    } catch (e: Exception) {
+        Log.w(TAG, "Не удалось получить available RAM: ${e.message}")
+        0L
+    }
+
+    private fun loadNativeModel(path: String): NativeLoadOutcome {
+        return try {
+            val json = LlamaBridge.nativeLoadModelWithCapabilities(
+                path,
+                4096,
+                _uiState.value.threadCount,
+                availableRamBytes()
+            )
+            val info = LocalModelInfo.parse(json)
+            if (info != null) {
+                val loaded = info.ok && info.modelLoaded && info.nativeResources == 2 &&
+                    info.contextSize > 0
+                val error = if (loaded) {
+                    ""
+                } else {
+                    info.errorMessage.ifBlank { "Нативный загрузчик вернул некорректный результат" }
+                }
+                return NativeLoadOutcome(info, error)
+            }
+            // The compatibility native API returns plain text. Treat an empty or
+            // malformed structured response as an error rather than assuming success.
+            NativeLoadOutcome(null, json.ifBlank { "Нативный загрузчик вернул пустой ответ" })
+        } catch (e: LinkageError) {
+            val message = "Нативная GGUF-библиотека недоступна: ${e.message ?: e.javaClass.simpleName}"
+            Log.e(TAG, message, e)
+            NativeLoadOutcome(null, message)
+        } catch (e: Exception) {
+            val message = "Ошибка нативной загрузки GGUF: ${e.message ?: e.javaClass.simpleName}"
+            Log.e(TAG, message, e)
+            NativeLoadOutcome(null, message)
+        }
+    }
+
+    private fun localReadyMessage(displayName: String, info: LocalModelInfo): String {
+        val moe = if (info.isQwen2Moe) {
+            " • experts=${info.expertCount} • top-k=${info.topK}"
+        } else ""
+        return "Модель готова: $displayName • ${info.architecture} • context=${info.contextSize}" +
+            moe + " • estimate=${formatLocalBytes(info.memoryEstimateBytes)}"
+    }
+
     /**
      * Загрузка модели из URI Android Storage Access Framework (SAF).
      * Приоритет отдается прямому чтению без копирования.
@@ -1315,13 +1376,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(statusMessage = "Загрузка модели в память ($displayName)...")
                     }
 
-                    val error = LlamaBridge.nativeLoadModel(
-                        pathToUse,
-                        4096,
-                        _uiState.value.threadCount
-                    )
-
-                    if (error.isEmpty()) {
+                    val outcome = loadNativeModel(pathToUse)
+                    val info = outcome.info
+                    if (outcome.error.isEmpty() && info?.modelLoaded == true) {
                         LlamaBridge.isModelLoaded = true
                         val direct = if (File(pathToUse).exists() && File(pathToUse).length() > 0) pathToUse else null
                         saveLastModelInfo(direct, uri.toString(), displayName)
@@ -1330,37 +1387,53 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                                 isModelLoaded = true,
                                 isLoadingModel = false,
                                 modelPath = displayName,
-                                statusMessage = "Модель готова: $displayName"
+                                localModelInfo = info,
+                                localModelErrorCode = "",
+                                statusMessage = if (info.isQwen2Moe) {
+                                    localReadyMessage(displayName, info)
+                                } else {
+                                    "Модель готова: $displayName"
+                                }
                             )
                         }
                         updateRamUsage()
                         return@launch
                     } else {
-                        Log.w(TAG, "Не удалось загрузить напрямую ($pathToUse): $error")
-                        openPfd?.close()
-                        openPfd = null
-
-                        val isFatalModelError = error.contains("unknown model architecture") ||
-                                                error.contains("unsupported") ||
-                                                error.contains("нехватка памяти") ||
-                                                error.contains("out of memory") ||
-                                                error.contains("cannot allocate")
-
-                        if (isFatalModelError) {
-                            val friendlyError = formatLoadError(error)
+                        Log.w(TAG, "Не удалось загрузить напрямую ($pathToUse): ${outcome.error}")
+                        val errorCode = info?.errorCode.orEmpty()
+                        // Preserve the legacy dense fallback. A file-verified
+                        // MoE may retry only an open/descriptor failure; validation,
+                        // admission, cancellation, and load failures are fatal.
+                        val isMoe = info?.isQwen2Moe == true
+                        val legacyFatal = outcome.error.contains("unknown model architecture") ||
+                            outcome.error.contains("unsupported") ||
+                            outcome.error.contains("нехватка памяти") ||
+                            outcome.error.contains("out of memory") ||
+                            outcome.error.contains("cannot allocate")
+                        val canRetryFromCache = errorCode == "E_GGUF_OPEN" ||
+                            (!isMoe && !legacyFatal)
+                        if (!canRetryFromCache) {
+                            openPfd?.close()
+                            openPfd = null
+                            LlamaBridge.isModelLoaded = false
                             _uiState.update {
                                 it.copy(
                                     isModelLoaded = false,
                                     isLoadingModel = false,
-                                    statusMessage = friendlyError
+                                    localModelInfo = info,
+                                    localModelErrorCode = errorCode,
+                                    statusMessage = formatLoadError(outcome.error, if (info?.isQwen2Moe == true) errorCode else "")
                                 )
                             }
                             updateRamUsage()
                             return@launch
                         }
-
+                        openPfd?.close()
+                        openPfd = null
                         _uiState.update {
                             it.copy(
+                                localModelInfo = null,
+                                localModelErrorCode = "",
                                 statusMessage = "Прямой доступ не удался. Проверка места для локального кэша..."
                             )
                         }
@@ -1441,13 +1514,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         }
         updateRamUsage()
 
-        val error = LlamaBridge.nativeLoadModel(
-            path,
-            4096,
-            _uiState.value.threadCount
-        )
-
-        if (error.isEmpty()) {
+        val outcome = loadNativeModel(path)
+        val info = outcome.info
+        if (outcome.error.isEmpty() && info?.modelLoaded == true) {
             LlamaBridge.isModelLoaded = true
             saveLastModelInfo(path, null, displayName)
             _uiState.update {
@@ -1455,36 +1524,66 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                     isModelLoaded = true,
                     isLoadingModel = false,
                     modelPath = displayName,
-                    statusMessage = "Модель готова: $displayName"
+                    localModelInfo = info,
+                    localModelErrorCode = "",
+                    statusMessage = if (info.isQwen2Moe) {
+                        localReadyMessage(displayName, info)
+                    } else {
+                        "Модель готова: $displayName"
+                    }
                 )
             }
         } else {
-            val friendlyError = formatLoadError(error)
+            val errorCode = info?.errorCode.orEmpty()
+            LlamaBridge.isModelLoaded = false
             _uiState.update {
                 it.copy(
                     isModelLoaded = false,
                     isLoadingModel = false,
-                    statusMessage = friendlyError
+                    localModelInfo = info,
+                    localModelErrorCode = errorCode,
+                    statusMessage = formatLoadError(outcome.error, if (info?.isQwen2Moe == true) errorCode else "")
                 )
             }
         }
         updateRamUsage()
     }
 
-    private fun formatLoadError(error: String): String {
-        return when {
-            error.contains("unknown model architecture: 'qwen35'") || error.contains("'qwen35'") ->
-                "Архитектура 'qwen35' (Qwen 3.5) содержит гибридные слои DeltaNet и не поддерживается мобильным llama.cpp. Используйте официальные модели линейки Qwen 2.5 (архитектура 'qwen2') или Llama-3.2."
-            error.contains("unknown model architecture") ->
-                "Неподдерживаемая архитектура ($error). Поддерживаются архитектуры: Qwen 2.5 (qwen2), LLaMA 3/3.2 (llama), Gemma 2 (gemma2), Mistral, Phi-3."
-            error.contains("недостаточно памяти") || error.contains("out of memory") ->
-                "Недостаточно RAM для модели. Выберите модель 1.5B или закройте тяжелые приложения."
-            else -> error
+    private fun formatLoadError(error: String, errorCode: String = ""): String {
+        return when (errorCode) {
+            "E_CANCELLED" -> "Загрузка модели отменена"
+            "E_MEMORY_UNKNOWN" -> "Не удалось определить доступную RAM. Загрузка qwen2moe заблокирована."
+            "E_MEMORY_INSUFFICIENT" -> "Недостаточно RAM для модели и KV-кэша. Выберите меньшую модель или закройте тяжелые приложения."
+            "E_MEMORY_ESTIMATE_OVERFLOW" -> "Некорректные размеры модели: оценка памяти переполняет вычисления."
+            "E_CONTEXT_CREATE" -> "Не удалось создать контекст модели после проверки памяти."
+            "E_MODEL_LOAD" -> "Не удалось загрузить веса GGUF: $error"
+            "E_GGUF_OPEN" -> "Не удалось открыть файл модели: $error"
+            "E_MMAP_UNSUPPORTED" -> "Для qwen2moe требуется mmap. Неподдерживаемый fallback в RAM отключён."
+            "E_TOP_K_INVALID" -> "Некорректные expert_count/top_k в GGUF. Значения не подставляются по умолчанию."
+            "E_ARCH_UNSUPPORTED" -> "Архитектура не поддерживается этим MVP. Поддерживается только file-verified qwen2moe для MoE."
+            "E_METADATA_MISSING", "E_METADATA_TYPE", "E_METADATA_VALUE",
+            "E_TENSOR_MISSING", "E_TENSOR_TYPE", "E_TENSOR_SHAPE", "E_TENSOR_UNEXPECTED",
+            "E_GGUF_INVALID", "E_GGUF_TRUNCATED", "E_GGUF_UNSUPPORTED", "E_GGUF_SHARDED" ->
+                "Некорректный или неподдерживаемый GGUF ($errorCode): $error"
+            else -> when {
+                error.contains("unknown model architecture: 'qwen35'") || error.contains("'qwen35'") ->
+                    "Архитектура 'qwen35' (Qwen 3.5) содержит гибридные слои DeltaNet и не поддерживается мобильным llama.cpp. Используйте официальные модели линейки Qwen 2.5 (архитектура 'qwen2') или Llama-3.2."
+                error.contains("unknown model architecture") ->
+                    "Неподдерживаемая архитектура ($error). Поддерживаются архитектуры: Qwen 2.5 (qwen2), LLaMA 3/3.2 (llama), Gemma 2 (gemma2), Mistral, Phi-3."
+                error.contains("недостаточно памяти") || error.contains("out of memory") ->
+                    "Недостаточно RAM для модели. Выберите модель 1.5B или закройте тяжелые приложения."
+                else -> error
+            }
         }
     }
 
     fun loadModel(filePath: String) {
         val fileName = File(filePath).name
+        // A direct path does not need the descriptor used by a previous SAF
+        // load. Keep that descriptor only while native code is using its
+        // /proc/self/fd path.
+        openPfd?.close()
+        openPfd = null
         viewModelScope.launch(Dispatchers.IO) {
             loadModelInternal(filePath, fileName)
         }
@@ -2702,6 +2801,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         }
         LlamaBridge.isModelLoaded = false
         LlamaBridge.nativeUnload()
+        val remainingResources = LlamaBridge.nativeGetNativeResourceCount()
         openPfd?.close()
         openPfd = null
 
@@ -2713,7 +2813,11 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 isModelLoaded = false,
                 isLoadingModel = false,
                 modelPath = "",
-                statusMessage = if (it.providerType == LLMProviderType.LOCAL_GGUF) {
+                localModelInfo = null,
+                localModelErrorCode = "",
+                statusMessage = if (remainingResources != 0) {
+                    "Ошибка освобождения нативных ресурсов модели: $remainingResources"
+                } else if (it.providerType == LLMProviderType.LOCAL_GGUF) {
                     "Модель выгружена из памяти"
                 } else {
                     buildIdleStatus(it)
