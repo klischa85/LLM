@@ -267,6 +267,18 @@ enum class LLMProviderType(
     )
 }
 
+/** Restores every valid saved provider, including offline GGUF. */
+internal fun providerFromSavedPreference(saved: String?): LLMProviderType {
+    return try {
+        LLMProviderType.valueOf(saved.orEmpty())
+    } catch (_: Exception) {
+        LLMProviderType.OPENROUTER
+    }
+}
+
+/** The complete provider list used by the settings dialog. */
+internal fun providerChoices(): List<LLMProviderType> = LLMProviderType.values().toList()
+
 data class ApiChatMessage(
     val role: String,
     val content: String,

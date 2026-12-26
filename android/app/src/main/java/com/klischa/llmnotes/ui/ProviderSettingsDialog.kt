@@ -30,6 +30,7 @@ import com.klischa.llmnotes.LLMViewModel
 import com.klischa.llmnotes.UiState
 import com.klischa.llmnotes.api.LLMProviderType
 import com.klischa.llmnotes.api.OpenCodeClient
+import com.klischa.llmnotes.api.providerChoices
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 
@@ -41,7 +42,7 @@ fun ProviderSettingsDialog(
 ) {
     val context = LocalContext.current
     val provider = uiState.providerType
-    val allProviders = remember { LLMProviderType.values().filter { it != LLMProviderType.LOCAL_GGUF } }
+    val allProviders = remember { providerChoices() }
     val freeProviders = remember { allProviders.filter { it.hasFreeTier } }
 
     var showOnlyFree by remember { mutableStateOf(provider.hasFreeTier) }

@@ -26,6 +26,7 @@ import com.klischa.llmnotes.agent.SubagentRunner
 import com.klischa.llmnotes.api.ApiChatMessage
 import com.klischa.llmnotes.api.LLMProviderType
 import com.klischa.llmnotes.api.OpenCodeClient
+import com.klischa.llmnotes.api.providerFromSavedPreference
 import com.klischa.llmnotes.browser.AgentBrowserEngine
 import com.klischa.llmnotes.data.TodoItem
 import com.klischa.llmnotes.llm.ModelClient
@@ -321,13 +322,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
         val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val providerStr = prefs.getString(PREF_PROVIDER_TYPE, LLMProviderType.OPENROUTER.name)
-        val provider = try {
-            LLMProviderType.valueOf(providerStr ?: "")
-                .takeUnless { it == LLMProviderType.LOCAL_GGUF }
-                ?: LLMProviderType.OPENROUTER
-        } catch (_: Exception) {
-            LLMProviderType.OPENROUTER
-        }
+        val provider = providerFromSavedPreference(providerStr)
         val customBaseUrl = prefs.getString(PREF_CUSTOM_BASE_URL, "") ?: ""
         val thinkingEnabled = prefs.getBoolean(PREF_THINKING_ENABLED, true)
         // New installations use the formal enum preference. Keep the old boolean
