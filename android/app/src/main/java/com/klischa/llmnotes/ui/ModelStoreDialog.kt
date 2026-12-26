@@ -50,7 +50,7 @@ fun ModelStoreDialog(
     onModelReady: (String) -> Unit
 ) {
     if (!LLMFlags.LOCAL_GGUF_ENABLED) {
-        Text("Локальная модель отключена")
+        Text("Выберите облачный провайдер")
         return
     }
 

@@ -39,7 +39,7 @@
             android:layout_weight="1"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="Офлайн GGUF"
+            android:text="Провайдер не выбран"
             android:textColor="#89B4FA"
             android:textSize="10sp" />
 

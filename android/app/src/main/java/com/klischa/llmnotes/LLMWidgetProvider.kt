@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.widget.RemoteViews
+import com.klischa.llmnotes.api.LLMProviderType
 
 /**
  * Виджет для рабочего стола Android.
@@ -24,7 +25,7 @@ class LLMWidgetProvider : AppWidgetProvider() {
     ) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val lastResponse = prefs.getString(PREF_WIDGET_LAST_RESPONSE, null)
-        val lastModel = prefs.getString(PREF_WIDGET_LAST_MODEL, "LLM • Офлайн / Облако")
+        val lastModel = prefs.getString(PREF_WIDGET_LAST_MODEL, "LLM • Облачный провайдер")
 
         for (appWidgetId in appWidgetIds) {
             updateAppWidget(context, appWidgetManager, appWidgetId, lastResponse, lastModel)
@@ -46,10 +47,11 @@ class LLMWidgetProvider : AppWidgetProvider() {
         ) {
             val views = RemoteViews(context.packageName, R.layout.widget_llm_minimal)
 
-            // Отображение названия модели
+            // Old widget preferences are retained, but a legacy local label is
+            // never displayed after stage C. Cloud labels remain unchanged.
             views.setTextViewText(
                 R.id.widget_model_badge,
-                modelName ?: "Офлайн GGUF"
+                displayModelLabel(context, modelName)
             )
 
             // Отображение последнего ответа
@@ -80,6 +82,21 @@ class LLMWidgetProvider : AppWidgetProvider() {
             appWidgetManager.updateAppWidget(appWidgetId, views)
         }
 
+        internal fun displayModelLabel(context: Context, modelName: String?): String {
+            val appPrefs = context.getSharedPreferences("llm_app_prefs", Context.MODE_PRIVATE)
+            val savedProvider = appPrefs.getString("provider_type", null)
+            val legacyLocalLabel = modelName?.let {
+                it.contains("GGUF", ignoreCase = true) || it.contains("Офлайн", ignoreCase = true)
+            } == true
+            return if (savedProvider == LLMProviderType.LOCAL_GGUF.name ||
+                modelName.isNullOrBlank() || legacyLocalLabel
+            ) {
+                "Провайдер не выбран"
+            } else {
+                modelName.orEmpty()
+            }
+        }
+
         /**
          * Метод обновления всех экземпляров виджета на рабочем столе из приложения.
          */
@@ -103,7 +120,7 @@ class LLMWidgetProvider : AppWidgetProvider() {
             val componentName = ComponentName(context, LLMWidgetProvider::class.java)
             val appWidgetIds = appWidgetManager.getAppWidgetIds(componentName)
 
-            val displayModel = modelName ?: prefs.getString(PREF_WIDGET_LAST_MODEL, "Офлайн GGUF")
+            val displayModel = modelName ?: prefs.getString(PREF_WIDGET_LAST_MODEL, null)
             for (widgetId in appWidgetIds) {
                 updateAppWidget(context, appWidgetManager, widgetId, response, displayModel)
             }

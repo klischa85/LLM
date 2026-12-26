@@ -419,11 +419,10 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
         val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val providerStr = prefs.getString(PREF_PROVIDER_TYPE, null)
-        val savedProvider = try {
-            LLMProviderType.valueOf(providerStr?.trim().orEmpty())
-        } catch (_: Exception) {
-            null
-        }
+        val isLegacyLocalProvider = providerStr?.trim()?.equals(
+            LLMProviderType.LOCAL_GGUF.name,
+            ignoreCase = true
+        ) == true
         val customBaseUrl = prefs.getString(PREF_CUSTOM_BASE_URL, "") ?: ""
         val thinkingEnabled = prefs.getBoolean(PREF_THINKING_ENABLED, true)
 
@@ -494,7 +493,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         // preference no longer contains LOCAL_GGUF. No GGUF path, URI, or
         // local parameter is removed by this migration.
         val editor = prefs.edit()
-        if (savedProvider == LLMProviderType.LOCAL_GGUF) {
+        if (isLegacyLocalProvider) {
             editor.putString(PREF_LEGACY_PROVIDER_TYPE, providerStr)
         }
         if (provider != null) {
@@ -508,7 +507,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
         val pickerRequested = prefs.getBoolean(PREF_PROVIDER_PICKER_REQUESTED, false)
         val shouldOpenPicker = !providerSelected &&
-            (pickerRequested || !migrationCompleted || savedProvider == LLMProviderType.LOCAL_GGUF)
+            (pickerRequested || !migrationCompleted || isLegacyLocalProvider)
         if (providerSelected && pickerRequested) {
             prefs.edit().remove(PREF_PROVIDER_PICKER_REQUESTED).apply()
         }
@@ -2484,7 +2483,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         getApplication(),
                         prompt,
                         widgetAnswer,
-                        if (modelClient.capabilities.isLocal) "Офлайн GGUF • ${_uiState.value.modelPath}" else "${activeProvider.displayName} • $activeRemoteModel"
+                        if (modelClient.capabilities.isLocal) "Провайдер не выбран" else "${activeProvider.displayName} • $activeRemoteModel"
                     )
                 }
 

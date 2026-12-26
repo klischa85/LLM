@@ -275,7 +275,7 @@ enum class LLMProviderType(
  */
 internal fun providerFromSavedPreference(saved: String?): LLMProviderType? {
     val provider = try {
-        LLMProviderType.valueOf(saved?.trim().orEmpty())
+        LLMProviderType.valueOf(saved?.trim()?.uppercase(Locale.US).orEmpty())
     } catch (_: Exception) {
         return null
     }
