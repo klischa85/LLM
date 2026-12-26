@@ -516,16 +516,20 @@ object SkillManager {
     /**
      * Формирует блок активных скиллов для включения в системный промпт.
      * Также поддерживает одноразовый вызов `/slug запрос` прямо в тексте сообщения.
+     * [includeEnabledSkills]=false оставляет только явно вызванный `/slug` skill.
      */
     fun resolveSkillsForPrompt(
         allSkills: List<AgentSkill>,
         userPrompt: String,
-        isLocalCompact: Boolean
+        isLocalCompact: Boolean,
+        includeEnabledSkills: Boolean = true
     ): ResolvedSkills {
         val active = linkedMapOf<String, AgentSkill>()
-        for (skill in allSkills) {
-            if (skill.enabled) {
-                active[skill.id] = skill
+        if (includeEnabledSkills) {
+            for (skill in allSkills) {
+                if (skill.enabled) {
+                    active[skill.id] = skill
+                }
             }
         }
 

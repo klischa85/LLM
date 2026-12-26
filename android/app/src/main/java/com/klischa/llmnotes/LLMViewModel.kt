@@ -242,6 +242,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         private const val PREF_PLAN_ONLY_MODE = "plan_only_mode" // legacy preference
         private const val PREF_EXECUTION_MODE = "execution_mode"
         private const val PREF_AGENT_MODE_ENABLED = "agent_mode_enabled"
+        private const val PREF_LOCAL_AGENT_MODE_ENABLED = "local_agent_mode_enabled"
         private const val PREF_AGENT_CONFIRM_MODE = "agent_confirm_mode"
         private const val PREF_BROWSER_SEARCH_ENGINE = "browser_search_engine"
         private const val PREF_BROWSER_INCOGNITO = "browser_incognito"
@@ -368,6 +369,21 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun agentModePreferenceKey(provider: LLMProviderType): String =
+        if (provider == LLMProviderType.LOCAL_GGUF) {
+            PREF_LOCAL_AGENT_MODE_ENABLED
+        } else {
+            PREF_AGENT_MODE_ENABLED
+        }
+
+    private fun agentModeForProvider(
+        prefs: android.content.SharedPreferences,
+        provider: LLMProviderType
+    ): Boolean = prefs.getBoolean(
+        agentModePreferenceKey(provider),
+        provider != LLMProviderType.LOCAL_GGUF
+    )
+
     private fun getSavedModelForProvider(prefs: android.content.SharedPreferences, provider: LLMProviderType): String {
         if (provider == LLMProviderType.LOCAL_GGUF) return ""
         val key = modelPrefKeyFor(provider)
@@ -407,7 +423,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val models = OpenCodeClient.getDefaultModels(provider)
         val loadedSkills = SkillManager.loadSkills(app)
 
-        val agentEnabled = prefs.getBoolean(PREF_AGENT_MODE_ENABLED, true)
+        val agentEnabled = agentModeForProvider(prefs, provider)
         val confirmStr = prefs.getString(PREF_AGENT_CONFIRM_MODE, AgentConfirmationMode.CONFIRM_DESTRUCTIVE.name)
         val confirmMode = try {
             AgentConfirmationMode.valueOf(confirmStr ?: "")
@@ -938,7 +954,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAgentModeEnabled(enabled: Boolean) {
         val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putBoolean(PREF_AGENT_MODE_ENABLED, enabled).apply()
+        val preferenceKey = agentModePreferenceKey(_uiState.value.providerType)
+        prefs.edit().putBoolean(preferenceKey, enabled).apply()
         _uiState.update {
             it.copy(
                 agentModeEnabled = enabled,
@@ -1030,7 +1047,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             val updated = current.copy(
                 providerType = type,
                 openCodeSelectedModel = selectedModel,
-                openCodeAvailableModels = defaultModels
+                openCodeAvailableModels = defaultModels,
+                agentModeEnabled = agentModeForProvider(prefs, type)
             )
             updated.copy(statusMessage = buildIdleStatus(updated))
         }
@@ -1938,6 +1956,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val assistantMsgId = assistantMessage.id
         val existingChatId = stateSnapshot.currentChatId
         val activeProvider = stateSnapshot.providerType
+        val isLocalGguf = activeProvider == LLMProviderType.LOCAL_GGUF
         val activeCustomBaseUrl = stateSnapshot.customBaseUrl
         val activeRemoteModel = stateSnapshot.openCodeSelectedModel
         val activeTemperature = stateSnapshot.temperature
@@ -2058,7 +2077,10 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             val resolvedSkills = SkillManager.resolveSkillsForPrompt(
                 allSkills = activeSkillsSnapshot,
                 userPrompt = prompt,
-                isLocalCompact = modelClient.capabilities.compactSkills
+                isLocalCompact = modelClient.capabilities.compactSkills,
+                // Local ordinary chat stays clean; explicit local agent mode and
+                // every cloud provider retain the existing automatic skills.
+                includeEnabledSkills = !isLocalGguf || agentEnabled
             )
             val effectiveUserPromptText = resolvedSkills.cleanedPrompt
 
@@ -2110,7 +2132,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 telemetryContext,
                 agentPrompt,
                 mcpPrompt,
-                if (activeExecutionMode == AgentExecutionMode.PLAN) "РЕЖИМ ПЛАНА (READ-ONLY): ничего не изменяй и не выполняй действия. Не вызывай инструменты и не открывай/редактируй файлы или сайты. Только проанализируй задачу и выдай пошаговый план, риски и ожидаемые результаты. Выполнение возможно только после явного переключения пользователя в режим BUILD." else "РЕЖИМ BUILD: пользователь разрешил выполнять действия согласно настройкам агента и запрашивать предусмотренные подтверждения.",
+                if (isLocalGguf && !agentEnabled) "" else if (activeExecutionMode == AgentExecutionMode.PLAN) "РЕЖИМ ПЛАНА (READ-ONLY): ничего не изменяй и не выполняй действия. Не вызывай инструменты и не открывай/редактируй файлы или сайты. Только проанализируй задачу и выдай пошаговый план, риски и ожидаемые результаты. Выполнение возможно только после явного переключения пользователя в режим BUILD." else "РЕЖИМ BUILD: пользователь разрешил выполнять действия согласно настройкам агента и запрашивать предусмотренные подтверждения.",
                 thinkingDirective
             )
                 .filter { it.isNotBlank() }
