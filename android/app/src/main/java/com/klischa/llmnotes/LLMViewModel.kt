@@ -31,6 +31,8 @@ import com.klischa.llmnotes.data.TodoItem
 import com.klischa.llmnotes.llm.ModelClient
 import com.klischa.llmnotes.llm.ModelClientFactory
 import com.klischa.llmnotes.llm.ModelReadiness
+import com.klischa.llmnotes.llm.LocalModelInfo
+import com.klischa.llmnotes.llm.formatLocalBytes
 import com.klischa.llmnotes.browser.BrowserSearchEngine
 import com.klischa.llmnotes.security.PermissionGate
 import com.klischa.llmnotes.security.SecureKeyStore
