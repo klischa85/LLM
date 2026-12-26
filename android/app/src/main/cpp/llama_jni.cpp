@@ -878,11 +878,7 @@ Java_com_klischa_llmnotes_LlamaBridge_nativeGenerate(
 
     // Защита от переполнения контекстного окна n_ctx
     const int n_ctx = static_cast<int>(llama_n_ctx(g_context));
-    if (n_ctx <= 0) {
-        if (callback_class) env->DeleteLocalRef(callback_class);
-        return utf8_to_jstring(env, "Ошибка: некорректный размер контекста");
-    }
-    const int max_prompt_tokens = llama_android::prompt_token_limit(n_ctx);
+    const int max_prompt_tokens = std::max(64, n_ctx - 32);
     if (static_cast<int>(prompt_tokens.size()) > max_prompt_tokens) {
         LOGI("Промпт (%zu токенов) превышает лимит контекста (%d). Обрезаем старую часть.", prompt_tokens.size(), max_prompt_tokens);
         // Сохраняем BOS/начало (64 токена) и самый свежий хвост
@@ -895,14 +891,9 @@ Java_com_klischa_llmnotes_LlamaBridge_nativeGenerate(
         prompt_tokens.swap(trimmed);
     }
 
-    const int output_token_limit = llama_android::generation_token_limit(
-        n_ctx, prompt_tokens.size(), max_tokens
-    );
-
-    // Use the context's admitted batch size. Dense models retain the historical
-    // 512-token batch; small MoE contexts must not allocate a larger batch.
+    // Подготовка KV-кэша и батчевое декодирование промпта по 512 токенов (исправляет SIGSEGV при длинном контексте!)
     llama_kv_cache_clear(g_context);
-    const int n_batch = std::max(1, std::min(512, static_cast<int>(llama_n_batch(g_context))));
+    const int n_batch = 512;
     struct llama_batch batch = llama_batch_init(n_batch, 0, 1);
 
     for (size_t start = 0; start < prompt_tokens.size(); start += n_batch) {
@@ -941,7 +932,7 @@ Java_com_klischa_llmnotes_LlamaBridge_nativeGenerate(
     candidates.reserve(n_vocab);
 
     // Цикл декодирования токенов (с защитой n_cur < n_ctx)
-    while (generated_count < output_token_limit && n_cur < n_ctx && !g_stop_requested.load()) {
+    while (generated_count < max_tokens && n_cur < n_ctx && !g_stop_requested.load()) {
         float * logits = llama_get_logits_ith(g_context, batch.n_tokens - 1);
         if (!logits) {
             LOGE("Ошибка: logits == nullptr");
