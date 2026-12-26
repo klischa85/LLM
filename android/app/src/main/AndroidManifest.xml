@@ -45,6 +45,12 @@
             </intent-filter>
         </activity>
 
+        <!-- Explicit metadata-only GGUF chat-template diagnostics -->
+        <activity
+            android:name=".GGUFDiagnosticsActivity"
+            android:exported="false"
+            android:theme="@style/Theme.LLMNotes" />
+
         <!-- Компактное окно быстрого ввода запроса (вызывается с виджета на рабочем столе) -->
         <activity
             android:name=".QuickPromptActivity"

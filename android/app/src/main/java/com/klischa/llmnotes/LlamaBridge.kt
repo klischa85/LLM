@@ -48,6 +48,8 @@ object LlamaBridge {
     ): String
     external fun nativeGetModelStatus(): String
     external fun nativeGetNativeResourceCount(): Int
+    /** Inspect a direct path or SAF /proc/self/fd path using vocab_only=true. No prompt or inference. */
+    external fun nativeInspectChatTemplate(modelPath: String): String
     external fun nativeFormatPrompt(systemPrompt: String, userPrompt: String): String
     external fun nativeFormatChat(roles: Array<String>, contents: Array<String>): String
     external fun nativeGenerate(

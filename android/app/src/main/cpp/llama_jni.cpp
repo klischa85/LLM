@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <android/log.h>
 #include "llama.h"
+#include "chat_template_diagnostics.h"
 #include "gguf_preflight.h"
 #include "generation_budget.h"
 
@@ -100,6 +101,59 @@ static std::string native_result_json(const NativeModelResult & result) {
     json += ",\"mmapPlanned\":" + std::string(result.mmap_planned ? "true" : "false");
     json += ",\"modelLoaded\":" + std::string(result.model_loaded ? "true" : "false");
     json += ",\"nativeResources\":" + std::to_string(result.native_resources);
+    json += "}";
+    return json;
+}
+
+static std::string chat_diagnostics_json(const llama_android::ChatTemplateDiagnostic & diagnostic) {
+    std::string json = "{";
+    json += "\"ok\":true";
+    json += ",\"modelLoaded\":" + std::string(diagnostic.model_loaded ? "true" : "false");
+    json += ",\"modelVocabOnly\":" + std::string(diagnostic.model_vocab_only ? "true" : "false");
+    json += ",\"inferenceRun\":" + std::string(diagnostic.inference_run ? "true" : "false");
+    json += ",\"effectiveNativeAvailable\":" +
+            std::string(diagnostic.effective_native_available ? "true" : "false");
+    json += ",\"templatePresent\":" + std::string(diagnostic.template_present ? "true" : "false");
+    json += ",\"templateRequiredBytes\":" + std::to_string(diagnostic.template_required_bytes);
+    json += ",\"truncatedByB3600Buffer\":" +
+            std::string(diagnostic.truncated_by_b3600_buffer ? "true" : "false");
+    json += ",\"templateFnv1a64\":" + json_string(diagnostic.template_fnv1a64);
+    // This is model-provided metadata, not an application message. It lets the
+    // exact GGUF template be compared with the official tokenizer template.
+    json += ",\"templateText\":" + json_string(diagnostic.template_text);
+    json += ",\"selectedTemplate\":" + json_string(diagnostic.selected_template);
+    json += ",\"apiResult\":" + std::to_string(diagnostic.api_result);
+    json += ",\"apiRedactedPrompt\":" + json_string(diagnostic.api_redacted_prompt);
+    json += ",\"redactedPrompt\":" + json_string(diagnostic.redacted_prompt);
+
+    json += ",\"specialTokens\":[";
+    for (size_t i = 0; i < diagnostic.special_tokens.size(); ++i) {
+        if (i != 0) json += ",";
+        const auto & token = diagnostic.special_tokens[i];
+        json += "{\"name\":" + json_string(token.name);
+        json += ",\"id\":" + std::to_string(token.id);
+        json += ",\"isEog\":" + std::string(token.is_eog ? "true" : "false") + "}";
+    }
+    json += "]";
+
+    json += ",\"stopTokens\":[";
+    for (size_t i = 0; i < diagnostic.stop_tokens.size(); ++i) {
+        if (i != 0) json += ",";
+        const auto & stop = diagnostic.stop_tokens[i];
+        json += "{\"marker\":" + json_string(stop.marker) + ",\"ids\":[";
+        for (size_t j = 0; j < stop.ids.size(); ++j) {
+            if (j != 0) json += ",";
+            json += std::to_string(stop.ids[j]);
+        }
+        json += "],\"singleTokenEog\":" +
+                std::string(stop.single_token_eog ? "true" : "false");
+        json += ",\"tokenizationOk\":" +
+                std::string(stop.tokenization_ok ? "true" : "false");
+        json += ",\"error\":" + std::to_string(stop.error) + "}";
+    }
+    json += "]";
+    json += ",\"eomTokenId\":" + std::to_string(diagnostic.eom_token_id);
+    json += ",\"eomIsEog\":" + std::string(diagnostic.eom_is_eog ? "true" : "false");
     json += "}";
     return json;
 }
@@ -198,6 +252,60 @@ static void llama_log_callback_capture(enum ggml_log_level level, const char * t
             LOGI("%s", text);
         }
     }
+}
+
+// The inspector renders fixed placeholders, so neither user nor system message
+// text can reach logcat through this function.
+static void log_chat_template_diagnostic(
+    const llama_android::ChatTemplateDiagnostic & diagnostic,
+    bool include_prompt
+) {
+    if (!include_prompt) {
+        const std::string fingerprint = diagnostic.template_fnv1a64.empty()
+            ? "none" : diagnostic.template_fnv1a64;
+        LOGI(
+            "GGUF_CHAT template_present=%d template_bytes=%d truncated_by_b3600=%d fnv1a64=%s",
+            diagnostic.template_present ? 1 : 0,
+            diagnostic.template_required_bytes,
+            diagnostic.truncated_by_b3600_buffer ? 1 : 0,
+            fingerprint.c_str()
+        );
+        for (const auto & token : diagnostic.special_tokens) {
+            LOGI(
+                "GGUF_STOP %s id=%d eog=%d",
+                token.name.c_str(), token.id, token.is_eog ? 1 : 0
+            );
+        }
+        for (size_t i = 0; i < diagnostic.stop_tokens.size(); ++i) {
+            const auto & stop = diagnostic.stop_tokens[i];
+            std::string ids;
+            for (size_t j = 0; j < stop.ids.size(); ++j) {
+                if (j != 0) ids += ",";
+                ids += std::to_string(stop.ids[j]);
+            }
+            LOGI(
+                "GGUF_STOP marker=%s ids=%s single_token_eog=%d tokenization_ok=%d error=%d",
+                stop.marker.c_str(), ids.c_str(),
+                stop.single_token_eog ? 1 : 0, stop.tokenization_ok ? 1 : 0, stop.error
+            );
+        }
+        return;
+    }
+
+    LOGI(
+        "GGUF_CHAT selected=%s api_result=%d template_present=%d truncated_by_b3600=%d",
+        diagnostic.selected_template.c_str(), diagnostic.api_result,
+        diagnostic.template_present ? 1 : 0,
+        diagnostic.truncated_by_b3600_buffer ? 1 : 0
+    );
+    std::string api_prompt = llama_android::diagnostic_escape(diagnostic.api_redacted_prompt);
+    const bool api_truncated = api_prompt.size() > 3500;
+    if (api_truncated) api_prompt.resize(3500);
+    LOGI("GGUF_API_PROMPT redacted=%s truncated=%d", api_prompt.c_str(), api_truncated ? 1 : 0);
+    std::string prompt = llama_android::diagnostic_escape(diagnostic.redacted_prompt);
+    const bool truncated = prompt.size() > 3500;
+    if (truncated) prompt.resize(3500);
+    LOGI("GGUF_PROMPT redacted=%s truncated=%d", prompt.c_str(), truncated ? 1 : 0);
 }
 
 /**
@@ -675,6 +783,52 @@ Java_com_klischa_llmnotes_LlamaBridge_nativeStop(JNIEnv *env, jobject thiz) {
     LOGI("Запрос на прерывание инференса или загрузки");
     g_stop_requested.store(true);
     g_load_cancel_requested.store(true);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_klischa_llmnotes_LlamaBridge_nativeInspectChatTemplate(
+    JNIEnv *env,
+    jobject thiz,
+    jstring model_path
+) {
+    (void) thiz;
+    std::lock_guard<std::mutex> lock(g_llama_mutex);
+    const std::string path = jstring_to_utf8(env, model_path);
+    if (path.empty()) {
+        return utf8_to_jstring(env, "{\"ok\":false,\"errorCode\":\"E_GGUF_OPEN\",\"inferenceRun\":false}");
+    }
+
+    // SAF supplies /proc/self/fd/<fd>. Keep the descriptor open in Kotlin and
+    // load only metadata/vocabulary here. No context, weights decode, or
+    // inference is created, and the path itself is never returned in JSON.
+    llama_backend_init();
+    llama_model_params params = llama_model_default_params();
+    params.n_gpu_layers = 0;
+    params.vocab_only = true;
+    params.use_mmap = false;
+    params.use_mlock = false;
+    params.check_tensors = false;
+    llama_model * model = llama_load_model_from_file(path.c_str(), params);
+    if (model == nullptr) {
+        return utf8_to_jstring(env, "{\"ok\":false,\"errorCode\":\"E_MODEL_LOAD\",\"inferenceRun\":false}");
+    }
+
+    std::string json;
+    try {
+        // Only fixed role names are supplied. Message contents are constants
+        // inside the inspector, so no application user text can enter JSON.
+        const std::vector<std::string> roles = {"system", "user", "assistant", "user"};
+        auto diagnostic = llama_android::inspect_chat_template(model, roles);
+        diagnostic.model_vocab_only = true;
+        diagnostic.inference_run = false;
+        log_chat_template_diagnostic(diagnostic, true);
+        json = chat_diagnostics_json(diagnostic);
+    } catch (...) {
+        llama_free_model(model);
+        return utf8_to_jstring(env, "{\"ok\":false,\"errorCode\":\"E_INSPECTION\",\"inferenceRun\":false}");
+    }
+    llama_free_model(model);
+    return utf8_to_jstring(env, json);
 }
 
 JNIEXPORT void JNICALL

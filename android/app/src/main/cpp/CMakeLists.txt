@@ -30,6 +30,8 @@ endif()
 
 add_library(llama-android SHARED
     llama_jni.cpp
+    chat_template_diagnostics.cpp
+    chat_template_diagnostics.h
     gguf_preflight.cpp
     gguf_preflight.h
     generation_budget.h

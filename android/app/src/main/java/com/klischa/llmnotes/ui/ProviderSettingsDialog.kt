@@ -26,6 +26,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.klischa.llmnotes.GGUFDiagnosticsActivity
 import com.klischa.llmnotes.LLMViewModel
 import com.klischa.llmnotes.UiState
 import com.klischa.llmnotes.api.LLMProviderType
@@ -472,11 +473,23 @@ fun ProviderSettingsDialog(
                         )
                     }
                 } else {
-                    Text(
-                        text = provider.description,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = provider.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Button(
+                            onClick = {
+                                context.startActivity(
+                                    Intent(context, GGUFDiagnosticsActivity::class.java)
+                                )
+                                onDismiss()
+                            }
+                        ) {
+                            Text("Открыть GGUF diagnostics")
+                        }
+                    }
                 }
             }
         },
