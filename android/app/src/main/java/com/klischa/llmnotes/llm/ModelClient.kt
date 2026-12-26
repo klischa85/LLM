@@ -155,7 +155,7 @@ data class RecoveryPrompts(
     }
 }
 
-/** Фичефлаги транспортных клиентов. Локальный GGUF отключён: UI его не предлагает. */
+/** Фичефлаги транспортных клиентов. Локальный GGUF доступен после выбора модели. */
 object LLMFlags {
-    const val LOCAL_GGUF_ENABLED: Boolean = false
+    const val LOCAL_GGUF_ENABLED: Boolean = true
 }

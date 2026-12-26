@@ -433,6 +433,7 @@ fun ChatScreen(
                     uiState = uiState,
                     onInputTextChange = { viewModel.updateInputText(it) },
                     onSendClick = { viewModel.sendMessage() },
+                    onSendEnter = { viewModel.sendMessage() },
                     onEnqueueClick = { viewModel.enqueueFollowUp() },
                     onStopClick = { viewModel.stopGeneration() },
                     onAttachFileClick = onAttachFileClick,

@@ -32,6 +32,7 @@ import com.klischa.llmnotes.data.TodoItem
 import com.klischa.llmnotes.llm.ModelClient
 import com.klischa.llmnotes.llm.ModelClientFactory
 import com.klischa.llmnotes.llm.ModelReadiness
+import com.klischa.llmnotes.llm.LLMFlags
 import com.klischa.llmnotes.llm.LocalModelInfo
 import com.klischa.llmnotes.llm.formatLocalBytes
 import com.klischa.llmnotes.browser.BrowserSearchEngine
@@ -265,8 +266,68 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun tryAutoLoadLastModel() {
-        // Локальные GGUF-модели отключены; приложение использует удалённых провайдеров.
-        return
+        // Автозагрузка только для локального провайдера и только если пользователь
+        // не отключил её ранее (например, кнопкой «Выгрузить модель»).
+        if (!LLMFlags.LOCAL_GGUF_ENABLED) return
+        if (_uiState.value.providerType != LLMProviderType.LOCAL_GGUF) return
+        if (_uiState.value.isModelLoaded || _uiState.value.isLoadingModel) return
+
+        val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(PREF_AUTO_LOAD_ENABLED, true)) return
+
+        val lastPath = prefs.getString(PREF_LAST_MODEL_PATH, null)
+        val lastUriStr = prefs.getString(PREF_LAST_MODEL_URI, null)
+        val lastName = prefs.getString(PREF_LAST_MODEL_NAME, "модели") ?: "модели"
+
+        // Приоритет 1: сохранённый прямой путь к файлу.
+        if (!lastPath.isNullOrBlank()) {
+            val file = File(lastPath)
+            if (file.exists() && file.canRead() && file.length() > 0) {
+                Log.i(TAG, "Автозагрузка сохранённой GGUF-модели: $lastName")
+                _uiState.update {
+                    it.copy(
+                        isLoadingModel = true,
+                        statusMessage = "Автозагрузка модели ($lastName)..."
+                    )
+                }
+                loadModel(lastPath)
+                return
+            }
+        }
+
+        // Приоритет 2: сохранённый URI SAF.
+        if (!lastUriStr.isNullOrBlank()) {
+            try {
+                val uri = Uri.parse(lastUriStr)
+                Log.i(TAG, "Автозагрузка сохранённой GGUF-модели по URI: $lastName")
+                _uiState.update {
+                    it.copy(
+                        isLoadingModel = true,
+                        statusMessage = "Автозагрузка модели ($lastName)..."
+                    )
+                }
+                loadModelUri(uri)
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "Не удалось выполнить автозагрузку по URI: ${e.message}")
+            }
+        }
+
+        // Приоритет 3: ранее кэшированная модель во внутренней папке models.
+        val modelsDir = File(getApplication<Application>().filesDir, "models")
+        val cachedFile = modelsDir.listFiles()?.firstOrNull {
+            it.extension.lowercase() == "gguf" && it.length() > 0
+        }
+        if (cachedFile != null) {
+            Log.i(TAG, "Автозагрузка кэшированной GGUF-модели: ${cachedFile.name}")
+            _uiState.update {
+                it.copy(
+                    isLoadingModel = true,
+                    statusMessage = "Автозагрузка модели (${cachedFile.name})..."
+                )
+            }
+            loadModel(cachedFile.absolutePath)
+        }
     }
 
     init {
@@ -1818,12 +1879,23 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         // Base URL, API-ключ); внутри логики шагов провайдер не проверяется.
         when (ModelClientFactory.readiness(
             provider = stateSnapshot.providerType,
-            isModelLoaded = stateSnapshot.isModelLoaded,
+            isModelLoaded = stateSnapshot.isModelLoaded && LlamaBridge.isModelLoaded,
             customBaseUrl = stateSnapshot.customBaseUrl,
             hasCurrentApiKey = stateSnapshot.hasCurrentApiKey
         )) {
             ModelReadiness.Ready -> Unit
-            ModelReadiness.LocalDisabled -> return
+            ModelReadiness.LocalDisabled -> {
+                val message = when {
+                    !LLMFlags.LOCAL_GGUF_ENABLED ->
+                        "Локальный GGUF отключён в этой сборке; черновик сохранён."
+                    stateSnapshot.isLoadingModel ->
+                        "Дождитесь загрузки модели GGUF; черновик сохранён."
+                    else ->
+                        "Модель GGUF не загружена. Выберите модель и дождитесь готовности; черновик сохранён."
+                }
+                _uiState.update { it.copy(statusMessage = message) }
+                return
+            }
             ModelReadiness.MissingBaseUrl -> {
                 _uiState.update {
                     it.copy(

@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
@@ -26,6 +28,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.klischa.llmnotes.QueuedFollowUp
@@ -212,6 +215,7 @@ fun ChatInputBar(
     uiState: UiState,
     onInputTextChange: (String) -> Unit,
     onSendClick: () -> Unit,
+    onSendEnter: () -> Unit,
     onEnqueueClick: () -> Unit,
     onStopClick: () -> Unit,
     onAttachFileClick: () -> Unit,
@@ -375,7 +379,11 @@ fun ChatInputBar(
                         .weight(1f)
                         .heightIn(min = 52.dp, max = 130.dp),
                     shape = RoundedCornerShape(22.dp),
-                    enabled = isReady
+                    enabled = isReady,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(
+                        onSend = { onSendEnter() }
+                    )
                 )
 
                 if (uiState.isGenerating) {
