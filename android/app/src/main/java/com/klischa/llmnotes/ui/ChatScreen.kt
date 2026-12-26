@@ -56,7 +56,6 @@ fun ChatScreen(
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val coroutineScope = rememberCoroutineScope()
     var chatSearchQuery by remember { mutableStateOf("") }
-    var showModelStore by remember { mutableStateOf(false) }
     var pendingRollbackMessage by remember { mutableStateOf<ChatMessage?>(null) }
 
     // Диалог подтверждения отмены отправленного сообщения и отката чата до этого момента
@@ -76,7 +75,7 @@ fun ChatScreen(
         )
     }
 
-    // Диалог настройки провайдеров (DeepSeek, OpenRouter, Groq, OpenCode GO/ZEN, локальный GGUF)
+    // Диалог настройки облачных провайдеров
     if (uiState.isProviderDialogVisible) {
         ProviderSettingsDialog(
             uiState = uiState,
@@ -111,14 +110,6 @@ fun ChatScreen(
             viewModel = viewModel,
             onImportSkillFileClick = onImportSkillFileClick,
             onDismiss = { viewModel.setSkillsDialogVisible(false) }
-        )
-    }
-
-    // Каталог моделей: скачивание GGUF прямо из приложения
-    if (showModelStore) {
-        ModelStoreDialog(
-            onDismiss = { showModelStore = false },
-            onModelReady = { path -> viewModel.loadModel(path) }
         )
     }
 
@@ -264,12 +255,10 @@ fun ChatScreen(
                                 maxLines = 1,
                                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                             )
-                            val modelDisplayName = when (uiState.providerType) {
-                                LLMProviderType.LOCAL_GGUF -> {
-                                    if (uiState.isModelLoaded) java.io.File(uiState.modelPath).name.ifBlank { uiState.modelPath }
-                                    else "Офлайн GGUF • Helio G99"
-                                }
-                                else -> "${uiState.providerType.displayName} • ${uiState.openCodeSelectedModel}"
+                            val modelDisplayName = if (uiState.providerSelected) {
+                                "${uiState.providerType.displayName} • ${uiState.openCodeSelectedModel}"
+                            } else {
+                                "Провайдер не выбран"
                             }
                             Text(
                                 text = modelDisplayName,
@@ -305,12 +294,12 @@ fun ChatScreen(
                             }
                         }
 
-                        // Выбор провайдера (Локально / DeepSeek / OpenRouter / Groq / OpenCode)
+                        // Выбор облачного провайдера
                         IconButton(onClick = { viewModel.setProviderDialogVisible(true) }) {
                             Icon(
                                 imageVector = Icons.Default.Settings,
                                 contentDescription = "Провайдер LLM",
-                                tint = if (uiState.providerType != LLMProviderType.LOCAL_GGUF) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                tint = MaterialTheme.colorScheme.primary
                             )
                         }
 
@@ -323,23 +312,6 @@ fun ChatScreen(
                             )
                         }
 
-                        // Каталог моделей (скачать GGUF из интернета)
-                        if (uiState.providerType == LLMProviderType.LOCAL_GGUF) {
-                            IconButton(onClick = { showModelStore = true }) {
-                                Text(text = "\u2B07\uFE0F", fontSize = 16.sp)
-                            }
-                        }
-
-                        // Выбор GGUF модели (только в локальном режиме)
-                        if (uiState.providerType == LLMProviderType.LOCAL_GGUF) {
-                            IconButton(onClick = onSelectModelClick) {
-                                Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = "Выбрать GGUF"
-                                )
-                            }
-                        }
-
                         // Очистить историю диалога
                         if (uiState.messages.isNotEmpty()) {
                             IconButton(onClick = { viewModel.clearChat() }) {
@@ -350,16 +322,6 @@ fun ChatScreen(
                             }
                         }
 
-                        // Выгрузить локальную модель
-                        if (uiState.providerType == LLMProviderType.LOCAL_GGUF && uiState.isModelLoaded) {
-                            IconButton(onClick = { viewModel.unloadModel() }) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = "Выгрузить модель",
-                                    tint = MaterialTheme.colorScheme.error
-                                )
-                            }
-                        }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.surfaceVariant
@@ -466,7 +428,7 @@ fun ChatScreen(
         // Невидимый фоновый веб-чат DeepSeek: страница живёт постоянно,
         // чтобы сообщения уходили программно, без прыжков в полноэкранный сайт.
         // Полноэкранный экран монтируется отдельно и только для входа/капчи.
-        if (uiState.providerType == LLMProviderType.DEEPSEEK_WEB && !uiState.isDeepSeekWebVisible) {
+        if (uiState.providerSelected && uiState.providerType == LLMProviderType.DEEPSEEK_WEB && !uiState.isDeepSeekWebVisible) {
             DeepSeekHiddenHost()
         }
 

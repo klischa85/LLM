@@ -256,7 +256,8 @@ fun ChatInputBar(
                         } catch (_: Exception) { null }
                     }
                 }
-                val isTextOnlyProvider = !uiState.providerType.supportsVision
+                val isTextOnlyProvider = uiState.providerSelected &&
+                    !uiState.providerType.supportsVision
 
                 Surface(
                     color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
@@ -367,7 +368,7 @@ fun ChatInputBar(
                     placeholder = {
                         Text(
                             when {
-                                !isReady && uiState.providerType == LLMProviderType.LOCAL_GGUF -> "Сначала выберите модель GGUF..."
+                                !uiState.providerSelected -> "Выберите облачный провайдер..."
                                 !isReady && uiState.providerType == LLMProviderType.CUSTOM_OPENAI -> "Укажите Base URL в настройках..."
                                 !isReady -> "Укажите API-ключ ${uiState.providerType.displayName}..."
                                 uiState.isGenerating -> "Дополнить вопрос (встанет в очередь)..."

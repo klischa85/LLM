@@ -1,6 +1,7 @@
 package com.klischa.llmnotes
 
 import android.util.Log
+import com.klischa.llmnotes.llm.LLMFlags
 
 /**
  * JNI-мост для взаимодействия с C++ библиотекой llama.cpp.
@@ -14,12 +15,16 @@ object LlamaBridge {
     var isModelLoaded: Boolean = false
 
     init {
-        try {
-            System.loadLibrary("llama-android")
-            Log.i(TAG, "Библиотека llama-android успешно загружена")
-            nativeInit()
-        } catch (e: UnsatisfiedLinkError) {
-            Log.e(TAG, "Не удалось загрузить библиотеку llama-android: ${e.message}")
+        // Stage C must not initialize JNI or load a native engine merely because
+        // a retained compatibility class was referenced.
+        if (LLMFlags.LOCAL_GGUF_ENABLED) {
+            try {
+                System.loadLibrary("llama-android")
+                Log.i(TAG, "Библиотека llama-android успешно загружена")
+                nativeInit()
+            } catch (e: UnsatisfiedLinkError) {
+                Log.e(TAG, "Не удалось загрузить библиотеку llama-android: ${e.message}")
+            }
         }
     }
 
@@ -76,6 +81,6 @@ object LlamaBridge {
     external fun nativeUnload()
 
     fun stopGeneration() {
-        nativeStop()
+        if (LLMFlags.LOCAL_GGUF_ENABLED) nativeStop()
     }
 }

@@ -155,7 +155,7 @@ data class RecoveryPrompts(
     }
 }
 
-/** Фичефлаги транспортных клиентов. Локальный GGUF доступен после выбора модели. */
+/** Stage C keeps native sources for future work, but local inference is off. */
 object LLMFlags {
-    const val LOCAL_GGUF_ENABLED: Boolean = true
+    const val LOCAL_GGUF_ENABLED: Boolean = false
 }

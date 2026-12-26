@@ -23,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.klischa.llmnotes.ModelCatalog
+import com.klischa.llmnotes.llm.LLMFlags
 import com.klischa.llmnotes.ModelDownloader
 import com.klischa.llmnotes.ModelInfo
 import kotlinx.coroutines.CancellationException
@@ -48,6 +49,11 @@ fun ModelStoreDialog(
     onDismiss: () -> Unit,
     onModelReady: (String) -> Unit
 ) {
+    if (!LLMFlags.LOCAL_GGUF_ENABLED) {
+        Text("Локальная модель отключена")
+        return
+    }
+
     val context = LocalContext.current
     val downloader = remember { ModelDownloader(context.applicationContext) }
     val scope = rememberCoroutineScope()

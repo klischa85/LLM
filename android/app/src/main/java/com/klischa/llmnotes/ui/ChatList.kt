@@ -152,7 +152,6 @@ fun EmptyChatPlaceholder(
     onSelectModelClick: () -> Unit,
     onOpenProviderSettings: () -> Unit
 ) {
-    val isLocal = uiState.providerType == LLMProviderType.LOCAL_GGUF
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -171,15 +170,18 @@ fun EmptyChatPlaceholder(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = if (isLocal) "Офлайн-чат с LLM" else "Чат с ${uiState.providerType.displayName}",
+                    text = if (uiState.providerSelected) {
+                        "Чат с ${uiState.providerType.displayName}"
+                    } else {
+                        "Выберите облачный провайдер"
+                    },
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = when {
-                        isLocal && uiState.isModelLoaded -> "Модель готова к диалогу. Введите сообщение ниже или воспользуйтесь быстрыми кнопками."
-                        isLocal -> "Загрузите GGUF-модель (Qwen 2.5, Llama 3.2), чтобы начать общение, либо подключите бесплатный облачный API."
-                        !isLocal && uiState.isReadyToChat -> "Модель ${uiState.openCodeSelectedModel} готова к работе через ${uiState.providerType.displayName}."
+                        !uiState.providerSelected -> "Локальная модель отключена. Выберите облачный API или свой OpenAI-совместимый сервер."
+                        uiState.isReadyToChat -> "Модель ${uiState.openCodeSelectedModel} готова к работе через ${uiState.providerType.displayName}."
                         uiState.providerType == LLMProviderType.CUSTOM_OPENAI -> "Укажите Base URL вашего OpenAI-совместимого сервера в настройках провайдера."
                         else -> "Введите API-ключ для доступа к ${uiState.providerType.displayName} (ключ шифруется в Android Keystore)."
                     },
@@ -188,37 +190,19 @@ fun EmptyChatPlaceholder(
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center
                 )
 
-                Spacer(modifier = Modifier.height(14.dp))
-                if (isLocal && !uiState.isModelLoaded) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = onSelectModelClick,
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Выбрать файл .gguf")
-                        }
-                        OutlinedButton(
-                            onClick = onOpenProviderSettings,
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Подключить бесплатный API / Облако")
-                        }
-                    }
-                } else if (!isLocal && !uiState.isReadyToChat) {
+                if (!uiState.providerSelected || !uiState.isReadyToChat) {
+                    Spacer(modifier = Modifier.height(14.dp))
                     Button(
                         onClick = onOpenProviderSettings,
                         shape = RoundedCornerShape(10.dp)
                     ) {
                         Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (uiState.providerType == LLMProviderType.CUSTOM_OPENAI) "Настроить Base URL" else "Ввести API-ключ")
+                        Text(
+                            if (!uiState.providerSelected) "Выбрать облачный провайдер"
+                            else if (uiState.providerType == LLMProviderType.CUSTOM_OPENAI) "Настроить Base URL"
+                            else "Ввести API-ключ"
+                        )
                     }
                 }
             }

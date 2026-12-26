@@ -42,6 +42,9 @@ import androidx.lifecycle.lifecycleScope
 import com.klischa.llmnotes.api.ApiChatMessage
 import com.klischa.llmnotes.api.LLMProviderType
 import com.klischa.llmnotes.api.OpenCodeClient
+import com.klischa.llmnotes.api.migrateProviderSelection
+import com.klischa.llmnotes.api.providerChoices
+import com.klischa.llmnotes.web.DeepSeekWebController
 import com.klischa.llmnotes.security.SecureKeyStore
 import com.klischa.llmnotes.ui.LLMNotesTheme
 import kotlinx.coroutines.Dispatchers
@@ -137,21 +140,32 @@ fun QuickPromptDialogContent(
     var currentJob by remember { mutableStateOf<Job?>(null) }
     val cancelRequested = remember { AtomicBoolean(false) }
 
-    // Чтение настроек провайдера из SharedPreferences и зашифрованного SecureKeyStore
+    // Read the same cloud-only migration policy as the main ViewModel. Quick
+    // Prompt never falls back to OpenRouter or touches a saved GGUF path.
     val prefs = remember { context.getSharedPreferences("llm_app_prefs", Context.MODE_PRIVATE) }
-    val providerStr = prefs.getString("provider_type", LLMProviderType.OPENROUTER.name)
-    val provider = try {
-        LLMProviderType.valueOf(providerStr ?: "")
-            .takeUnless { it == LLMProviderType.LOCAL_GGUF }
-            ?: LLMProviderType.OPENROUTER
-    } catch (_: Exception) {
-        LLMProviderType.OPENROUTER
-    }
+    val providerStr = prefs.getString("provider_type", null)
     val customBaseUrl = prefs.getString("custom_openai_base_url", "") ?: ""
     val thinkingEnabled = prefs.getBoolean("thinking_enabled", true)
-
-    val modelName = when (provider) {
-        LLMProviderType.LOCAL_GGUF -> prefs.getString("last_model_name", "Офлайн GGUF") ?: "Офлайн GGUF"
+    val keyMasks = SecureKeyStore.getAllKeyMasks(context)
+    val configuredCloudProviders = providerChoices().filter { candidate ->
+        when (candidate) {
+            LLMProviderType.CUSTOM_OPENAI -> customBaseUrl.isNotBlank()
+            LLMProviderType.DEEPSEEK_WEB -> runCatching {
+                DeepSeekWebController(context.applicationContext).isLoggedIn()
+            }.getOrDefault(false)
+            else -> keyMasks[candidate].orEmpty().isNotEmpty()
+        }
+    }
+    val migratedProvider = migrateProviderSelection(
+        saved = providerStr,
+        lastCloudProvider = prefs.getString("last_cloud_provider_type", null),
+        configuredCloudProviders = configuredCloudProviders
+    )
+    val providerSelected = migratedProvider != null
+    val provider = migratedProvider ?: LLMProviderType.OPENROUTER
+    val modelName = if (!providerSelected) {
+        ""
+    } else when (provider) {
         LLMProviderType.DEEPSEEK -> prefs.getString("deepseek_model", null)
             ?: prefs.getString("model_${provider.name}", OpenCodeClient.getDefaultModel(provider))
             ?: OpenCodeClient.getDefaultModel(provider)
@@ -171,13 +185,12 @@ fun QuickPromptDialogContent(
             ?: OpenCodeClient.getDefaultModel(provider)
     }
 
-    val hasSavedKey = remember(provider) { SecureKeyStore.hasKey(context, provider) }
+    val hasSavedKey = remember(provider, providerSelected) {
+        providerSelected && SecureKeyStore.hasKey(context, provider)
+    }
 
     val stopCurrentGeneration = {
         cancelRequested.set(true)
-        if (provider == LLMProviderType.LOCAL_GGUF) {
-            LlamaBridge.stopGeneration()
-        }
         currentJob?.cancel()
         currentJob = null
         isGenerating = false
@@ -189,9 +202,6 @@ fun QuickPromptDialogContent(
         onDispose {
             if (isGenerating) {
                 cancelRequested.set(true)
-                if (provider == LLMProviderType.LOCAL_GGUF) {
-                    LlamaBridge.stopGeneration()
-                }
                 currentJob?.cancel()
             }
         }
@@ -244,7 +254,7 @@ fun QuickPromptDialogContent(
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                             )
                             Text(
-                                text = "${provider.displayName} • $modelName",
+                                text = if (providerSelected) "${provider.displayName} • $modelName" else "Провайдер не выбран",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 maxLines = 1
@@ -259,6 +269,22 @@ fun QuickPromptDialogContent(
                         modifier = Modifier.size(32.dp)
                     ) {
                         Icon(Icons.Default.Close, contentDescription = "Закрыть")
+                    }
+                }
+
+                if (!providerSelected) {
+                    Text(
+                        text = "Выберите облачный провайдер в основном приложении. Локальная модель не используется.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    TextButton(onClick = {
+                        // This is an event handler, not a composition side effect.
+                        // MainActivity owns the actual provider migration and picker.
+                        prefs.edit().putBoolean("provider_picker_requested", true).apply()
+                        onOpenFullApp(inputText)
+                    }) {
+                        Text("Открыть выбор провайдера")
                     }
                 }
 
@@ -387,7 +413,11 @@ fun QuickPromptDialogContent(
                             Toast.makeText(context, "Укажите Base URL для Custom API в настройках приложения", Toast.LENGTH_LONG).show()
                             return@Button
                         }
-                        if (provider != LLMProviderType.LOCAL_GGUF && provider.requiresApiKey && !hasSavedKey) {
+                        if (!providerSelected) {
+                            Toast.makeText(context, "Выберите облачный провайдер в основном приложении", Toast.LENGTH_LONG).show()
+                            return@Button
+                        }
+                        if (provider.requiresApiKey && !hasSavedKey) {
                             Toast.makeText(context, "Укажите API-ключ для ${provider.displayName} в настройках приложения", Toast.LENGTH_LONG).show()
                             return@Button
                         }
@@ -447,7 +477,7 @@ fun QuickPromptDialogContent(
                                 val responseBuilder = StringBuilder()
                                 var didRunInference = false
 
-                                if (provider != LLMProviderType.LOCAL_GGUF) {
+                                if (providerSelected) {
                                     didRunInference = true
                                     val decryptedKey = SecureKeyStore.getKey(context, provider)
                                     val messages = listOf(
@@ -474,43 +504,9 @@ fun QuickPromptDialogContent(
                                         isCancelled = { cancelRequested.get() }
                                     )
                                 } else {
-                                    if (LlamaBridge.isModelLoaded) {
-                                        didRunInference = true
-                                        val formatted = LlamaBridge.nativeFormatChat(
-                                            arrayOf("system", "user"),
-                                            arrayOf(systemContext, finalPrompt)
-                                        )
-                                        val callback = LlamaBridge.TokenCallback { token ->
-                                            responseBuilder.append(token)
-                                            for (marker in ThoughtParser.STOP_MARKERS) {
-                                                val idx = responseBuilder.indexOf(marker)
-                                                if (idx != -1) {
-                                                    LlamaBridge.stopGeneration()
-                                                    responseBuilder.setLength(idx)
-                                                    break
-                                                }
-                                            }
-                                            val cur = ThoughtParser.cleanStopTokens(responseBuilder.toString())
-                                            val parsed = ThoughtParser.parse(cur, isStreaming = true)
-                                            coroutineScope.launch(Dispatchers.Main) {
-                                                responseText = parsed.answerText
-                                                responseReasoning = parsed.thinkingText
-                                                isReasoningStreaming = parsed.isStillThinking
-                                            }
-                                        }
-                                        LlamaBridge.nativeGenerate(
-                                            formatted,
-                                            1024,
-                                            0.6f,
-                                            0.9f,
-                                            callback
-                                        )
-                                    } else {
-                                        withContext(Dispatchers.Main) {
-                                            isGenerating = false
-                                            statusText = "Модель не загружена"
-                                            responseText = "⚠️ Локальная модель GGUF не загружена в память.\nОткройте приложение LLM и выберите модель GGUF, либо переключитесь на облачные провайдеры (DeepSeek / Groq / OpenRouter)."
-                                        }
+                                    withContext(Dispatchers.Main) {
+                                        isGenerating = false
+                                        statusText = "Выберите облачный провайдер"
                                     }
                                 }
 

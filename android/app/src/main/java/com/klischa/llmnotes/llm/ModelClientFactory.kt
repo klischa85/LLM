@@ -6,7 +6,7 @@ import com.klischa.llmnotes.api.LLMProviderType
 sealed interface ModelReadiness {
     data object Ready : ModelReadiness
 
-    /** Локальный GGUF: фичефлаг выключен или модель не загружена. Тихий отказ, как раньше. */
+    /** Local GGUF is retained only as a disabled compatibility result. */
     data object LocalDisabled : ModelReadiness
 
     data object MissingBaseUrl : ModelReadiness
@@ -26,8 +26,7 @@ object ModelClientFactory {
         hasCurrentApiKey: Boolean
     ): ModelReadiness {
         return when {
-            provider == LLMProviderType.LOCAL_GGUF &&
-                (!LLMFlags.LOCAL_GGUF_ENABLED || !isModelLoaded) -> ModelReadiness.LocalDisabled
+            provider == LLMProviderType.LOCAL_GGUF -> ModelReadiness.LocalDisabled
             provider == LLMProviderType.CUSTOM_OPENAI && customBaseUrl.isBlank() ->
                 ModelReadiness.MissingBaseUrl
             provider.requiresApiKey && !hasCurrentApiKey -> ModelReadiness.MissingApiKey
@@ -46,12 +45,9 @@ object ModelClientFactory {
         conversationId: String
     ): ModelClient {
         return when (provider) {
-            LLMProviderType.LOCAL_GGUF -> {
-                check(LLMFlags.LOCAL_GGUF_ENABLED) {
-                    "Local GGUF client is disabled by feature flag LLMFlags.LOCAL_GGUF_ENABLED"
-                }
-                LocalLlamaClient(temperature = temperature, topP = topP)
-            }
+            LLMProviderType.LOCAL_GGUF -> throw IllegalStateException(
+                "Local GGUF inference is disabled in stage C"
+            )
             // Веб-чат DeepSeek — не messages-транспорт: скрейп WebView и свой
             // DeepSeekWebController.runToolLoop, поэтому в ModelClient он не превращается.
             LLMProviderType.DEEPSEEK_WEB -> throw IllegalStateException(

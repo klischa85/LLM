@@ -26,7 +26,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.klischa.llmnotes.GGUFDiagnosticsActivity
 import com.klischa.llmnotes.LLMViewModel
 import com.klischa.llmnotes.UiState
 import com.klischa.llmnotes.api.LLMProviderType
@@ -46,7 +45,7 @@ fun ProviderSettingsDialog(
     val allProviders = remember { providerChoices() }
     val freeProviders = remember { allProviders.filter { it.hasFreeTier } }
 
-    var showOnlyFree by remember { mutableStateOf(provider.hasFreeTier) }
+    var showOnlyFree by remember { mutableStateOf(uiState.providerSelected && provider.hasFreeTier) }
     var apiKeyDraft by remember(provider) { mutableStateOf("") }
     var isEditingKey by remember(provider, uiState.hasCurrentApiKey) {
         mutableStateOf(!uiState.hasCurrentApiKey)
@@ -65,6 +64,7 @@ fun ProviderSettingsDialog(
     }
 
     fun saveDraftIfPresent() {
+        if (!uiState.providerSelected) return
         val trimmed = apiKeyDraft.trim()
         if (trimmed.isNotEmpty()) {
             viewModel.saveProviderApiKey(trimmed, provider)
@@ -123,7 +123,7 @@ fun ProviderSettingsDialog(
                 }
 
                 // Провайдер без API-ключа: вход выполняется на сайте DeepSeek
-                if (provider == LLMProviderType.DEEPSEEK_WEB) {
+                if (uiState.providerSelected && provider == LLMProviderType.DEEPSEEK_WEB) {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(10.dp),
@@ -173,11 +173,11 @@ fun ProviderSettingsDialog(
                         val hasKey = uiState.savedKeyMasks.containsKey(item)
                         val labelSuffix = when {
                             hasKey -> " 🔒"
-                            item.hasFreeTier && item != LLMProviderType.LOCAL_GGUF && item != LLMProviderType.CUSTOM_OPENAI -> " • Free"
+                            item.hasFreeTier && item != LLMProviderType.CUSTOM_OPENAI -> " • Free"
                             else -> ""
                         }
                         FilterChip(
-                            selected = provider == item,
+                            selected = uiState.providerSelected && provider == item,
                             onClick = {
                                 saveDraftIfPresent()
                                 viewModel.setProviderType(item)
@@ -192,7 +192,7 @@ fun ProviderSettingsDialog(
                     }
                 }
 
-                if (provider != LLMProviderType.LOCAL_GGUF) {
+                if (uiState.providerSelected && provider != LLMProviderType.LOCAL_GGUF) {
                     // Карточка провайдера + кнопка перехода на страницу получения API-ключа прямо в браузере
                     Card(
                         colors = CardDefaults.cardColors(
@@ -473,21 +473,26 @@ fun ProviderSettingsDialog(
                         )
                     }
                 } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = provider.description,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Button(
-                            onClick = {
-                                context.startActivity(
-                                    Intent(context, GGUFDiagnosticsActivity::class.java)
-                                )
-                                onDismiss()
-                            }
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                        ),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text("Открыть GGUF diagnostics")
+                            Text(
+                                text = "Провайдер не выбран",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                            )
+                            Text(
+                                text = "Локальная модель отключена. Выберите облачный API или свой OpenAI-совместимый сервер выше.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }

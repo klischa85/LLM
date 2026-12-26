@@ -26,7 +26,8 @@ import com.klischa.llmnotes.agent.SubagentRunner
 import com.klischa.llmnotes.api.ApiChatMessage
 import com.klischa.llmnotes.api.LLMProviderType
 import com.klischa.llmnotes.api.OpenCodeClient
-import com.klischa.llmnotes.api.providerFromSavedPreference
+import com.klischa.llmnotes.api.migrateProviderSelection
+import com.klischa.llmnotes.api.providerChoices
 import com.klischa.llmnotes.browser.AgentBrowserEngine
 import com.klischa.llmnotes.data.TodoItem
 import com.klischa.llmnotes.llm.ModelClient
@@ -123,6 +124,8 @@ data class UiState(
     val currentChatId: String = "",
     val chatSessions: List<com.klischa.llmnotes.data.ChatSession> = emptyList(),
     val providerType: LLMProviderType = LLMProviderType.OPENROUTER,
+    /** False means that no cloud provider has been selected; providerType is only a placeholder. */
+    val providerSelected: Boolean = false,
     // Только замаскированные отпечатки сохранённых ключей (открытые ключи НИКОГДА не хранятся в UiState)
     val savedKeyMasks: Map<LLMProviderType, String> = emptyMap(),
     val customBaseUrl: String = "",
@@ -146,7 +149,7 @@ data class UiState(
     val isTodoSheetVisible: Boolean = false,
     val systemPrompt: String = SystemPromptPreset.UNIVERSAL.prompt,
     val isSystemPromptExpanded: Boolean = false,
-    val statusMessage: String = "Выберите модель GGUF в памяти смартфона",
+    val statusMessage: String = "Выберите облачный провайдер",
     val tokensPerSecond: Float = 0.0f,
     val totalTokensGenerated: Int = 0,
     val generationTimeSeconds: Float = 0.0f,
@@ -180,7 +183,11 @@ data class UiState(
     val activeToolStatus: String? = null
 ) {
     val currentKeyMask: String
-        get() = savedKeyMasks[providerType].orEmpty()
+        get() = if (providerSelected && providerType != LLMProviderType.LOCAL_GGUF) {
+            savedKeyMasks[providerType].orEmpty()
+        } else {
+            ""
+        }
 
     val hasCurrentApiKey: Boolean
         get() = currentKeyMask.isNotEmpty()
@@ -189,12 +196,14 @@ data class UiState(
         get() = skills.count { it.enabled }
 
     val isReadyToChat: Boolean
-        get() = when (providerType) {
-            LLMProviderType.LOCAL_GGUF -> isModelLoaded
-            // Веб-провайдеру API-ключ не нужен: готовность определяет сессия на сайте
-            LLMProviderType.DEEPSEEK_WEB -> true
-            LLMProviderType.CUSTOM_OPENAI -> customBaseUrl.isNotBlank()
-            else -> hasCurrentApiKey
+        get() {
+            if (!providerSelected || providerType == LLMProviderType.LOCAL_GGUF) return false
+            return when (providerType) {
+                // Веб-провайдеру API-ключ не нужен: готовность определяет сессия на сайте
+                LLMProviderType.DEEPSEEK_WEB -> true
+                LLMProviderType.CUSTOM_OPENAI -> customBaseUrl.isNotBlank()
+                else -> hasCurrentApiKey
+            }
         }
 }
 
@@ -232,6 +241,14 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         private const val PREF_LAST_MODEL_NAME = "last_model_name"
         private const val PREF_AUTO_LOAD_ENABLED = "auto_load_enabled"
         private const val PREF_PROVIDER_TYPE = "provider_type"
+        private const val PREF_LAST_CLOUD_PROVIDER = "last_cloud_provider_type"
+        private const val PREF_LEGACY_PROVIDER_TYPE = "legacy_provider_type"
+        private const val PREF_PROVIDER_MIGRATION_COMPLETED = "provider_migration_completed"
+        private const val PREF_PROVIDER_PICKER_REQUESTED = "provider_picker_requested"
+        // Local sampling fields are retained for compatibility but are never
+        // copied into cloud request parameters in stage C.
+        private const val CLOUD_TEMPERATURE = 0.6f
+        private const val CLOUD_TOP_P = 0.9f
         private const val PREF_DEEPSEEK_MODEL = "deepseek_model"
         private const val PREF_OPENCODE_MODEL_GO = "opencode_model_go"
         private const val PREF_OPENCODE_MODEL_ZEN = "opencode_model_zen"
@@ -252,6 +269,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveLastModelInfo(directPath: String?, uriStr: String?, displayName: String) {
+        if (!LLMFlags.LOCAL_GGUF_ENABLED) return
         val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().apply {
             if (directPath != null) {
@@ -267,9 +285,10 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun tryAutoLoadLastModel() {
+        // Stage C: retain old GGUF preferences but never restore or open a local model.
+        if (!LLMFlags.LOCAL_GGUF_ENABLED) return
         // Автозагрузка только для локального провайдера и только если пользователь
         // не отключил её ранее (например, кнопкой «Выгрузить модель»).
-        if (!LLMFlags.LOCAL_GGUF_ENABLED) return
         if (_uiState.value.providerType != LLMProviderType.LOCAL_GGUF) return
         if (_uiState.value.isModelLoaded || _uiState.value.isLoadingModel) return
 
@@ -338,10 +357,11 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun buildIdleStatus(state: UiState): String {
+        if (!state.providerSelected || state.providerType == LLMProviderType.LOCAL_GGUF) {
+            return "Выберите облачный провайдер"
+        }
         return when (state.providerType) {
-            LLMProviderType.LOCAL_GGUF ->
-                if (state.isModelLoaded) "Модель готова: ${state.modelPath}"
-                else "Выберите модель GGUF в памяти смартфона"
+            LLMProviderType.LOCAL_GGUF -> "Выберите облачный провайдер"
             LLMProviderType.CUSTOM_OPENAI ->
                 if (state.customBaseUrl.isNotBlank()) {
                     "Свой API готов (${state.openCodeSelectedModel.ifBlank { "укажите модель" }})"
@@ -398,10 +418,40 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val keyMasks = SecureKeyStore.getAllKeyMasks(app)
 
         val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val providerStr = prefs.getString(PREF_PROVIDER_TYPE, LLMProviderType.OPENROUTER.name)
-        val provider = providerFromSavedPreference(providerStr)
+        val providerStr = prefs.getString(PREF_PROVIDER_TYPE, null)
+        val savedProvider = try {
+            LLMProviderType.valueOf(providerStr?.trim().orEmpty())
+        } catch (_: Exception) {
+            null
+        }
         val customBaseUrl = prefs.getString(PREF_CUSTOM_BASE_URL, "") ?: ""
         val thinkingEnabled = prefs.getBoolean(PREF_THINKING_ENABLED, true)
+
+        // A configured provider is not contacted during migration. A saved key,
+        // a custom Base URL, or an existing DeepSeek Web session is sufficient
+        // evidence that the user previously configured that cloud provider.
+        val configuredCloudProviders = providerChoices().filter { candidate ->
+            when (candidate) {
+                LLMProviderType.CUSTOM_OPENAI -> customBaseUrl.isNotBlank()
+                LLMProviderType.DEEPSEEK_WEB -> runCatching {
+                    DeepSeekWebController(app).isLoggedIn()
+                }.getOrDefault(false)
+                else -> keyMasks[candidate].orEmpty().isNotEmpty()
+            }
+        }
+        val provider = migrateProviderSelection(
+            saved = providerStr,
+            lastCloudProvider = prefs.getString(PREF_LAST_CLOUD_PROVIDER, null),
+            configuredCloudProviders = configuredCloudProviders
+        )
+        val providerSelected = provider != null
+        val placeholderProvider = provider ?: LLMProviderType.OPENROUTER
+        val selectedModel = provider?.let { getSavedModelForProvider(prefs, it) }.orEmpty()
+        val models = provider?.let { OpenCodeClient.getDefaultModels(it) }.orEmpty()
+        val loadedSkills = SkillManager.loadSkills(app)
+        val agentEnabled = provider?.let { agentModeForProvider(prefs, it) }
+            ?: prefs.getBoolean(PREF_AGENT_MODE_ENABLED, true)
+
         // New installations use the formal enum preference. Keep the old boolean
         // as a migration fallback so existing PLAN users do not lose their mode.
         val savedExecutionMode = prefs.getString(PREF_EXECUTION_MODE, null)
@@ -419,11 +469,6 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 AgentExecutionMode.PLAN
             }
         }
-        val selectedModel = getSavedModelForProvider(prefs, provider)
-        val models = OpenCodeClient.getDefaultModels(provider)
-        val loadedSkills = SkillManager.loadSkills(app)
-
-        val agentEnabled = agentModeForProvider(prefs, provider)
         val confirmStr = prefs.getString(PREF_AGENT_CONFIRM_MODE, AgentConfirmationMode.CONFIRM_DESTRUCTIVE.name)
         val confirmMode = try {
             AgentConfirmationMode.valueOf(confirmStr ?: "")
@@ -442,16 +487,46 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             ?.takeIf { it.isNotEmpty() }
             ?: DeepSeekWebController.DEFAULT_SAFE_TOOLS
         AgentBrowserEngine.initSettings(browserEngine, browserIncognito)
-
         val termuxStatus = TermuxBridge.checkStatus(app)
+
+        val migrationCompleted = prefs.getBoolean(PREF_PROVIDER_MIGRATION_COMPLETED, false)
+        // Preserve the old value for diagnostics/rollback, while the active
+        // preference no longer contains LOCAL_GGUF. No GGUF path, URI, or
+        // local parameter is removed by this migration.
+        val editor = prefs.edit()
+        if (savedProvider == LLMProviderType.LOCAL_GGUF) {
+            editor.putString(PREF_LEGACY_PROVIDER_TYPE, providerStr)
+        }
+        if (provider != null) {
+            editor.putString(PREF_PROVIDER_TYPE, provider.name)
+            editor.putString(PREF_LAST_CLOUD_PROVIDER, provider.name)
+        } else {
+            editor.putString(PREF_PROVIDER_TYPE, "")
+        }
+        editor.putBoolean(PREF_PROVIDER_MIGRATION_COMPLETED, true)
+        editor.apply()
+
+        val pickerRequested = prefs.getBoolean(PREF_PROVIDER_PICKER_REQUESTED, false)
+        val shouldOpenPicker = !providerSelected &&
+            (pickerRequested || !migrationCompleted || savedProvider == LLMProviderType.LOCAL_GGUF)
+        if (providerSelected && pickerRequested) {
+            prefs.edit().remove(PREF_PROVIDER_PICKER_REQUESTED).apply()
+        }
 
         _uiState.update { current ->
             val updated = current.copy(
-                providerType = provider,
+                providerType = placeholderProvider,
+                providerSelected = providerSelected,
                 savedKeyMasks = keyMasks,
                 customBaseUrl = customBaseUrl,
                 openCodeSelectedModel = selectedModel,
                 openCodeAvailableModels = models,
+                isProviderDialogVisible = shouldOpenPicker,
+                isModelLoaded = false,
+                isLoadingModel = false,
+                modelPath = "",
+                localModelInfo = null,
+                localModelErrorCode = "",
                 thinkingEnabled = thinkingEnabled,
                 executionMode = executionMode,
                 skills = loadedSkills,
@@ -1037,8 +1112,22 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setProviderType(type: LLMProviderType) {
+        if (type == LLMProviderType.LOCAL_GGUF) {
+            _uiState.update {
+                it.copy(
+                    statusMessage = "Выберите облачный провайдер",
+                    isProviderDialogVisible = true
+                )
+            }
+            return
+        }
         val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putString(PREF_PROVIDER_TYPE, type.name).apply()
+        prefs.edit()
+            .putString(PREF_PROVIDER_TYPE, type.name)
+            .putString(PREF_LAST_CLOUD_PROVIDER, type.name)
+            .putBoolean(PREF_PROVIDER_MIGRATION_COMPLETED, true)
+            .remove(PREF_PROVIDER_PICKER_REQUESTED)
+            .apply()
 
         val selectedModel = getSavedModelForProvider(prefs, type)
         val defaultModels = OpenCodeClient.getDefaultModels(type)
@@ -1046,16 +1135,19 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { current ->
             val updated = current.copy(
                 providerType = type,
+                providerSelected = true,
                 openCodeSelectedModel = selectedModel,
                 openCodeAvailableModels = defaultModels,
-                agentModeEnabled = agentModeForProvider(prefs, type)
+                agentModeEnabled = agentModeForProvider(prefs, type),
+                isModelLoaded = false,
+                isLoadingModel = false
             )
             updated.copy(statusMessage = buildIdleStatus(updated))
         }
 
-        if (type == LLMProviderType.LOCAL_GGUF) {
-            tryAutoLoadLastModel()
-        } else if (_uiState.value.hasCurrentApiKey || (type == LLMProviderType.CUSTOM_OPENAI && _uiState.value.customBaseUrl.isNotBlank())) {
+        if (_uiState.value.hasCurrentApiKey ||
+            (type == LLMProviderType.CUSTOM_OPENAI && _uiState.value.customBaseUrl.isNotBlank())
+        ) {
             fetchRemoteModels()
         }
     }
@@ -1065,6 +1157,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun saveProviderApiKey(rawKey: String, provider: LLMProviderType = _uiState.value.providerType) {
         if (provider == LLMProviderType.LOCAL_GGUF) return
+        if (!_uiState.value.providerSelected && provider == _uiState.value.providerType) return
         val cleanKey = rawKey.trim()
         val app = getApplication<Application>()
         if (cleanKey.isEmpty()) {
@@ -1113,6 +1206,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setOpenCodeSelectedModel(model: String) {
+        if (!_uiState.value.providerSelected || _uiState.value.providerType == LLMProviderType.LOCAL_GGUF) return
         val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val key = modelPrefKeyFor(_uiState.value.providerType)
         if (key.isNotEmpty()) {
@@ -1129,7 +1223,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     fun fetchRemoteModels() {
         val state = _uiState.value
         val provider = state.providerType
-        if (provider == LLMProviderType.LOCAL_GGUF) return
+        if (!state.providerSelected || provider == LLMProviderType.LOCAL_GGUF) return
         if (provider.requiresApiKey && !state.hasCurrentApiKey) return
         if (provider == LLMProviderType.CUSTOM_OPENAI && state.customBaseUrl.isBlank()) return
 
@@ -1260,11 +1354,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         pendingApprovalDeferred = null
         permissionGate.clear()
         TermuxBridge.cancelAllPending()
-        LlamaBridge.nativeStop()
         openPfd?.close()
         openPfd = null
-        LlamaBridge.isModelLoaded = false
-        LlamaBridge.nativeUnload()
     }
 
     fun attachFile(name: String, sizeBytes: Long, content: String, path: String? = null) {
@@ -1357,13 +1448,11 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun loadNativeModel(path: String): NativeLoadOutcome {
+        if (!LLMFlags.LOCAL_GGUF_ENABLED) {
+            return NativeLoadOutcome(null, "Local model loading is disabled")
+        }
         return try {
-            val json = LlamaBridge.nativeLoadModelWithCapabilities(
-                path,
-                4096,
-                _uiState.value.threadCount,
-                availableRamBytes()
-            )
+            val json: String = error("Local model loading is disabled in stage C")
             val info = LocalModelInfo.parse(json)
             if (info != null) {
                 val loaded = info.ok && info.modelLoaded && info.nativeResources == 2 &&
@@ -1402,6 +1491,10 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
      * Приоритет отдается прямому чтению без копирования.
      */
     fun loadModelUri(uri: Uri) {
+        if (!LLMFlags.LOCAL_GGUF_ENABLED) {
+            _uiState.update { it.copy(statusMessage = "Выберите облачный провайдер") }
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val contentResolver = getApplication<Application>().contentResolver
             val (displayName, fileSize) = queryUriMetadata(contentResolver, uri)
@@ -1455,7 +1548,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                     val outcome = loadNativeModel(pathToUse)
                     val info = outcome.info
                     if (outcome.error.isEmpty() && info?.modelLoaded == true) {
-                        LlamaBridge.isModelLoaded = true
+                        Unit
                         val direct = if (File(pathToUse).exists() && File(pathToUse).length() > 0) pathToUse else null
                         saveLastModelInfo(direct, uri.toString(), displayName)
                         _uiState.update {
@@ -1491,7 +1584,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         if (!canRetryFromCache) {
                             openPfd?.close()
                             openPfd = null
-                            LlamaBridge.isModelLoaded = false
+                            Unit
                             _uiState.update {
                                 it.copy(
                                     isModelLoaded = false,
@@ -1582,6 +1675,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun loadModelInternal(path: String, displayName: String) {
+        if (!LLMFlags.LOCAL_GGUF_ENABLED) return
         _uiState.update {
             it.copy(
                 isLoadingModel = true,
@@ -1593,7 +1687,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val outcome = loadNativeModel(path)
         val info = outcome.info
         if (outcome.error.isEmpty() && info?.modelLoaded == true) {
-            LlamaBridge.isModelLoaded = true
+            Unit
             saveLastModelInfo(path, null, displayName)
             _uiState.update {
                 it.copy(
@@ -1611,7 +1705,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             }
         } else {
             val errorCode = info?.errorCode.orEmpty()
-            LlamaBridge.isModelLoaded = false
+            Unit
             _uiState.update {
                 it.copy(
                     isModelLoaded = false,
@@ -1654,6 +1748,10 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadModel(filePath: String) {
+        if (!LLMFlags.LOCAL_GGUF_ENABLED) {
+            _uiState.update { it.copy(statusMessage = "Выберите облачный провайдер") }
+            return
+        }
         val fileName = File(filePath).name
         // A direct path does not need the descriptor used by a previous SAF
         // load. Keep that descriptor only while native code is using its
@@ -1854,6 +1952,15 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         useCurrentUiAttachment: Boolean = true
     ) {
         val stateSnapshot = _uiState.value
+        if (!stateSnapshot.providerSelected || stateSnapshot.providerType == LLMProviderType.LOCAL_GGUF) {
+            _uiState.update {
+                it.copy(
+                    statusMessage = "Выберите облачный провайдер",
+                    isProviderDialogVisible = true
+                )
+            }
+            return
+        }
         if (stateSnapshot.isGenerating) {
             if (useCurrentUiAttachment) {
                 enqueueFollowUp(userText)
@@ -1897,21 +2004,18 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         // Base URL, API-ключ); внутри логики шагов провайдер не проверяется.
         when (ModelClientFactory.readiness(
             provider = stateSnapshot.providerType,
-            isModelLoaded = stateSnapshot.isModelLoaded && LlamaBridge.isModelLoaded,
+            isModelLoaded = false,
             customBaseUrl = stateSnapshot.customBaseUrl,
             hasCurrentApiKey = stateSnapshot.hasCurrentApiKey
         )) {
             ModelReadiness.Ready -> Unit
             ModelReadiness.LocalDisabled -> {
-                val message = when {
-                    !LLMFlags.LOCAL_GGUF_ENABLED ->
-                        "Локальный GGUF отключён в этой сборке; черновик сохранён."
-                    stateSnapshot.isLoadingModel ->
-                        "Дождитесь загрузки модели GGUF; черновик сохранён."
-                    else ->
-                        "Модель GGUF не загружена. Выберите модель и дождитесь готовности; черновик сохранён."
+                _uiState.update {
+                    it.copy(
+                        statusMessage = "Выберите облачный провайдер",
+                        isProviderDialogVisible = true
+                    )
                 }
-                _uiState.update { it.copy(statusMessage = message) }
                 return
             }
             ModelReadiness.MissingBaseUrl -> {
@@ -1956,11 +2060,13 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val assistantMsgId = assistantMessage.id
         val existingChatId = stateSnapshot.currentChatId
         val activeProvider = stateSnapshot.providerType
-        val isLocalGguf = activeProvider == LLMProviderType.LOCAL_GGUF
+        // Stage C has no local transport; keep every agent/cloud branch on the
+        // cloud path even if an old in-memory state is supplied by a test.
+        val isLocalGguf = false
         val activeCustomBaseUrl = stateSnapshot.customBaseUrl
         val activeRemoteModel = stateSnapshot.openCodeSelectedModel
-        val activeTemperature = stateSnapshot.temperature
-        val activeTopP = stateSnapshot.topP
+        val activeTemperature = CLOUD_TEMPERATURE
+        val activeTopP = CLOUD_TOP_P
         val baseSysPrompt = stateSnapshot.systemPrompt.trim()
         val agentEnabled = stateSnapshot.agentModeEnabled
         val activeExecutionMode = stateSnapshot.executionMode
@@ -2746,7 +2852,6 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         generationJob = null
         isRemoteCancelled = true
         isLocalCancelled = true
-        LlamaBridge.nativeStop()
         pendingApprovalDeferred?.complete(ToolApprovalDecision.DENY)
         pendingApprovalDeferred = null
         TermuxBridge.cancelAllPending()
@@ -2853,12 +2958,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         generationEpoch.incrementAndGet()
         generationJob?.cancel()
         generationJob = null
-        if (_uiState.value.providerType == LLMProviderType.LOCAL_GGUF) {
-            isLocalCancelled = true
-            LlamaBridge.nativeStop()
-        } else {
-            isRemoteCancelled = true
-        }
+        isRemoteCancelled = true
+        isLocalCancelled = true
         pendingApprovalDeferred?.complete(ToolApprovalDecision.DENY)
         pendingApprovalDeferred = null
         TermuxBridge.cancelAllPending()
@@ -2887,18 +2988,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun unloadModel() {
-        if (_uiState.value.isGenerating && _uiState.value.providerType == LLMProviderType.LOCAL_GGUF) {
-            stopGeneration()
-        }
-        LlamaBridge.isModelLoaded = false
-        LlamaBridge.nativeUnload()
-        val remainingResources = LlamaBridge.nativeGetNativeResourceCount()
-        openPfd?.close()
-        openPfd = null
-
-        val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putBoolean(PREF_AUTO_LOAD_ENABLED, false).apply()
-
+        // Kept for source compatibility. Stage C never calls native unload or
+        // changes the saved GGUF preferences.
+        if (_uiState.value.isGenerating) stopGeneration()
         _uiState.update {
             it.copy(
                 isModelLoaded = false,
@@ -2906,18 +2998,11 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 modelPath = "",
                 localModelInfo = null,
                 localModelErrorCode = "",
-                statusMessage = if (remainingResources != 0) {
-                    "Ошибка освобождения нативных ресурсов модели: $remainingResources"
-                } else if (it.providerType == LLMProviderType.LOCAL_GGUF) {
-                    "Модель выгружена из памяти"
-                } else {
-                    buildIdleStatus(it)
-                },
                 tokensPerSecond = 0.0f,
-                allocatedRamMb = 0
+                allocatedRamMb = 0,
+                statusMessage = buildIdleStatus(it)
             )
         }
-        updateRamUsage()
     }
 
     private fun updateRamUsage() {

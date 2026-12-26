@@ -267,17 +267,57 @@ enum class LLMProviderType(
     )
 }
 
-/** Restores every valid saved provider, including offline GGUF. */
-internal fun providerFromSavedPreference(saved: String?): LLMProviderType {
-    return try {
-        LLMProviderType.valueOf(saved.orEmpty())
+/**
+ * Restores a saved cloud provider without inventing a default.
+ *
+ * LOCAL_GGUF remains in the enum only so old preference values can be read and
+ * migrated. It is never returned as an active provider in stage C.
+ */
+internal fun providerFromSavedPreference(saved: String?): LLMProviderType? {
+    val provider = try {
+        LLMProviderType.valueOf(saved?.trim().orEmpty())
     } catch (_: Exception) {
-        LLMProviderType.OPENROUTER
+        return null
     }
+    return provider.takeUnless { it == LLMProviderType.LOCAL_GGUF }
 }
 
-/** The complete provider list used by the settings dialog. */
-internal fun providerChoices(): List<LLMProviderType> = LLMProviderType.values().toList()
+/** Cloud providers only; the settings dialog never offers local GGUF. */
+internal fun providerChoices(): List<LLMProviderType> =
+    LLMProviderType.values().filter { it != LLMProviderType.LOCAL_GGUF }
+
+/**
+ * Applies the stage-C migration policy without performing network I/O.
+ *
+ * A valid saved cloud provider keeps its selection. For a legacy local/invalid
+ * value, prefer the last explicitly used cloud provider when it is configured;
+ * otherwise use a single configured cloud provider. With several configured
+ * providers and no last-used hint, leave the selection empty rather than
+ * arbitrarily choosing OpenRouter (or any other provider).
+ */
+internal fun migrateProviderSelection(
+    saved: String?,
+    lastCloudProvider: String?,
+    configuredCloudProviders: List<LLMProviderType>
+): LLMProviderType? {
+    providerFromSavedPreference(saved)?.let { return it }
+
+    // Missing/corrupt values on a new or already migrated install must stay
+    // unselected. Only an explicitly legacy LOCAL_GGUF value triggers fallback
+    // to a previously configured cloud provider.
+    if (saved?.trim()?.equals(LLMProviderType.LOCAL_GGUF.name, ignoreCase = true) != true) {
+        return null
+    }
+
+    val configured = configuredCloudProviders.filter { it != LLMProviderType.LOCAL_GGUF }.distinct()
+    if (!lastCloudProvider.isNullOrBlank()) {
+        // A stale or unknown last-used value is not evidence for another
+        // provider. Ask the user instead of silently choosing a different API.
+        val last = providerFromSavedPreference(lastCloudProvider)
+        return last?.takeIf { it in configured }
+    }
+    return configured.singleOrNull()
+}
 
 data class ApiChatMessage(
     val role: String,

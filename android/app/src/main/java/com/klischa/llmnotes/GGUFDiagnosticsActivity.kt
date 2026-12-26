@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
 import com.klischa.llmnotes.ui.LLMNotesTheme
+import com.klischa.llmnotes.llm.LLMFlags
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -97,6 +98,10 @@ class GGUFDiagnosticsActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!LLMFlags.LOCAL_GGUF_ENABLED) {
+            finish()
+            return
+        }
         setContent {
             LLMNotesTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -165,14 +170,15 @@ class GGUFDiagnosticsActivity : ComponentActivity() {
     }
 
     private fun inspectChatTemplate() {
+        if (!LLMFlags.LOCAL_GGUF_ENABLED) return
         if (busy || saving || selectedPath.isBlank()) return
         busy = true
         rawJsonText = ""
         saveMessage = ""
         lifecycleScope.launch {
             try {
-                val json = withContext(Dispatchers.IO) {
-                    JSONObject(LlamaBridge.nativeInspectChatTemplate(selectedPath))
+                val json: JSONObject = withContext(Dispatchers.IO) {
+                    error("Local GGUF diagnostics are disabled in stage C")
                 }
                 rawJsonText = json.toString(2)
                 outputText = buildString {

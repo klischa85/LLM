@@ -25,7 +25,6 @@ import com.klischa.llmnotes.api.LLMProviderType
 
 @Composable
 fun DeviceStatusStrip(uiState: UiState) {
-    val isLocal = uiState.providerType == LLMProviderType.LOCAL_GGUF
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -47,8 +46,7 @@ fun DeviceStatusStrip(uiState: UiState) {
                             .size(9.dp)
                             .background(
                                 when {
-                                    isLocal && uiState.isModelLoaded -> Color(0xFF4CAF50)
-                                    !isLocal && uiState.isReadyToChat -> Color(0xFF4CAF50)
+                                    uiState.isReadyToChat -> Color(0xFF4CAF50)
                                     uiState.isLoadingModel -> Color(0xFF2196F3)
                                     else -> Color(0xFFFF9800)
                                 },
@@ -58,10 +56,8 @@ fun DeviceStatusStrip(uiState: UiState) {
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = when {
-                            isLocal && uiState.isModelLoaded -> "Модель активна"
-                            isLocal && uiState.isLoadingModel -> "Загрузка модели..."
-                            isLocal -> "Модель не выбрана"
-                            !isLocal && uiState.isReadyToChat -> {
+                            !uiState.providerSelected -> "Провайдер не выбран"
+                            uiState.isReadyToChat -> {
                                 val lock = if (uiState.hasCurrentApiKey) " 🔒" else ""
                                 "${uiState.providerType.displayName}$lock"
                             }
@@ -73,18 +69,11 @@ fun DeviceStatusStrip(uiState: UiState) {
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (isLocal) {
-                        Text(
-                            text = "RAM: ~${uiState.allocatedRamMb} МБ",
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                    } else {
-                        Text(
-                            text = "Облачный API",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.secondary
-                        )
-                    }
+                    Text(
+                        text = "Облачный API",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
                         text = if (uiState.tokensPerSecond > 0.0f) {
@@ -103,22 +92,14 @@ fun DeviceStatusStrip(uiState: UiState) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
 
-            // Текст статуса или ошибки
-            val isError = (isLocal && !uiState.isModelLoaded && !uiState.isLoadingModel &&
-                          (uiState.statusMessage.contains("Ошибка") ||
-                           uiState.statusMessage.contains("не найден") ||
-                           uiState.statusMessage.contains("не поддерживается") ||
-                           uiState.statusMessage.contains("Недостаточно"))) ||
-                          (!isLocal && uiState.statusMessage.contains("Ошибка"))
-
             if (uiState.statusMessage.isNotBlank()) {
                 Text(
                     text = uiState.statusMessage,
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                    color = when {
-                        isError -> MaterialTheme.colorScheme.error
-                        uiState.isLoadingModel -> MaterialTheme.colorScheme.primary
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (uiState.statusMessage.contains("Ошибка")) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
                     },
                     modifier = Modifier.padding(top = 2.dp)
                 )
@@ -202,11 +183,11 @@ fun QuickControlsBar(
 
         // Быстрый доступ к выбору API-провайдера
         FilterChip(
-            selected = uiState.providerType != LLMProviderType.LOCAL_GGUF,
+            selected = uiState.providerSelected,
             onClick = onOpenProviders,
             label = {
                 Text(
-                    text = uiState.providerType.chipLabel,
+                    text = if (uiState.providerSelected) uiState.providerType.chipLabel else "Выбрать провайдер",
                     fontSize = 11.sp
                 )
             }
@@ -303,31 +284,6 @@ fun SystemPromptCard(uiState: UiState, viewModel: LLMViewModel) {
                 )
             }
 
-            // Переключатель потоков (для локальной модели)
-            if (uiState.providerType == LLMProviderType.LOCAL_GGUF) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Потоки (Helio G99 оптимум: 2):",
-                        style = MaterialTheme.typography.labelSmall
-                    )
-                    Row {
-                        listOf(2, 3, 4).forEach { count ->
-                            FilterChip(
-                                selected = uiState.threadCount == count,
-                                onClick = { viewModel.setThreadCount(count) },
-                                label = { Text("$count", fontSize = 11.sp) },
-                                modifier = Modifier.padding(horizontal = 2.dp)
-                            )
-                        }
-                    }
-                }
-            }
         }
     }
 }
