@@ -46,7 +46,10 @@ class GGUFDiagnosticsActivity : ComponentActivity() {
     private var selectedPath by mutableStateOf("")
     private var selectedName by mutableStateOf("No GGUF selected")
     private var outputText by mutableStateOf("")
+    private var rawJsonText by mutableStateOf("")
+    private var saveMessage by mutableStateOf("")
     private var busy by mutableStateOf(false)
+    private var saving by mutableStateOf(false)
     private var openPfd: ParcelFileDescriptor? = null
 
     private val openDocumentLauncher = registerForActivityResult(
@@ -71,11 +74,25 @@ class GGUFDiagnosticsActivity : ComponentActivity() {
             selectedPath = "/proc/self/fd/${descriptor.fd}"
             selectedName = uri.lastPathSegment ?: "GGUF model"
             outputText = "Selected $selectedName\nNo model loaded; no inference.\n"
+            rawJsonText = ""
+            saveMessage = ""
         } catch (error: Exception) {
             selectedPath = ""
             selectedName = "Unable to open GGUF"
             outputText = "File error: ${error.message}\n"
+            rawJsonText = ""
+            saveMessage = ""
         }
+    }
+
+    private val saveRawJsonLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri == null) {
+            saveMessage = "Save cancelled; no file was created."
+            return@registerForActivityResult
+        }
+        saveRawJson(uri)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -109,19 +126,30 @@ class GGUFDiagnosticsActivity : ComponentActivity() {
                         )
                         Button(
                             onClick = { openDocumentLauncher.launch(arrayOf("*/*")) },
-                            enabled = !busy,
+                            enabled = !busy && !saving,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("Select GGUF (does not load)")
                         }
                         OutlinedButton(
                             onClick = { inspectChatTemplate() },
-                            enabled = selectedPath.isNotBlank() && !busy,
+                            enabled = selectedPath.isNotBlank() && !busy && !saving,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("Inspect chat template (vocab only, no inference)")
                         }
+                        OutlinedButton(
+                            onClick = {
+                                saveRawJsonLauncher.launch("gguf-diagnostics.json")
+                            },
+                            enabled = rawJsonText.isNotBlank() && !busy && !saving,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Save RAW JSON")
+                        }
                         if (busy) Text("Native metadata inspection in progress…", fontSize = 12.sp)
+                        if (saving) Text("Saving RAW JSON…", fontSize = 12.sp)
+                        if (saveMessage.isNotBlank()) Text(saveMessage, fontSize = 12.sp)
                         Text(
                             text = outputText.ifBlank {
                                 "Run the inspector after selecting a GGUF. The raw JSON is shown below."
@@ -137,13 +165,16 @@ class GGUFDiagnosticsActivity : ComponentActivity() {
     }
 
     private fun inspectChatTemplate() {
-        if (busy || selectedPath.isBlank()) return
+        if (busy || saving || selectedPath.isBlank()) return
         busy = true
+        rawJsonText = ""
+        saveMessage = ""
         lifecycleScope.launch {
             try {
                 val json = withContext(Dispatchers.IO) {
                     JSONObject(LlamaBridge.nativeInspectChatTemplate(selectedPath))
                 }
+                rawJsonText = json.toString(2)
                 outputText = buildString {
                     if (!json.optBoolean("ok", false)) {
                         append("\nCHAT TEMPLATE inspection failed: ")
@@ -189,12 +220,43 @@ class GGUFDiagnosticsActivity : ComponentActivity() {
                         append("eomIsEog=").append(json.optBoolean("eomIsEog")).append('\n')
                     }
                     append("\nRAW JSON (fixed placeholders only; no user prompt):\n")
-                    append(json.toString()).append('\n')
+                    append(rawJsonText).append('\n')
                 }
             } catch (error: Throwable) {
                 outputText += "\nDiagnostic error: ${error.message ?: error.javaClass.simpleName}\n"
             } finally {
                 busy = false
+            }
+        }
+    }
+
+    private fun saveRawJson(uri: Uri) {
+        // Capture the exact JSON shown by the inspector, not the surrounding
+        // human-readable diagnostics or a previously selected model's result.
+        val json = rawJsonText
+        if (json.isBlank()) {
+            saveMessage = "Save error: no RAW JSON available."
+            return
+        }
+        saving = true
+        saveMessage = ""
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val stream = contentResolver.openOutputStream(uri, "w")
+                        ?: error("Unable to open output URI")
+                    stream.use { output ->
+                        output.write(json.toByteArray(Charsets.UTF_8))
+                        output.flush()
+                    }
+                }
+                val fileName = uri.lastPathSegment ?: "gguf-diagnostics.json"
+                saveMessage = "Saved RAW JSON as $fileName. " +
+                    "Check the folder you chose in SAF (for example, Downloads)."
+            } catch (error: Exception) {
+                saveMessage = "Save error: ${error.message ?: error.javaClass.simpleName}"
+            } finally {
+                saving = false
             }
         }
     }
