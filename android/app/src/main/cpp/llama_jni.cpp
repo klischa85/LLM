@@ -12,6 +12,9 @@
 #include <unistd.h>
 #include <android/log.h>
 #include "llama.h"
+#include "chat_template_diagnostics.h"
+#include "gguf_preflight.h"
+#include "generation_budget.h"
 
 #define TAG "LlamaJni"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -20,8 +23,222 @@
 static llama_model   * g_model   = nullptr;
 static llama_context * g_context = nullptr;
 static std::atomic<bool> g_stop_requested(false);
+static std::atomic<bool> g_load_cancel_requested(false);
 static std::mutex g_llama_mutex;
+// Keeps the count returned by nativeGenerateWithCount tied to its own call,
+// even when another generation is requested immediately afterwards.
+static std::recursive_mutex g_generation_call_mutex;
+static int g_last_generated_count = 0;
+static bool g_last_generation_ok = false;
 static std::string g_last_error = "";
+
+struct NativeModelResult {
+    bool ok = false;
+    std::string error_code = "E_UNKNOWN";
+    std::string error_message = "Unknown native model error";
+    llama_android::GgufInfo info;
+    llama_android::MemoryAdmissionResult admission;
+    bool model_loaded = false;
+    bool mmap_used = false;
+    bool mmap_planned = false;
+    int context_size = 0;
+    int batch_size = 0;
+    int requested_context = 0;
+    uint64_t available_ram_bytes = 0;
+    // Snapshot the published resource count so formatting a returned load
+    // result never reads globals after the load mutex has been released.
+    int native_resources = 0;
+};
+
+static NativeModelResult g_loaded_result;
+
+static std::string json_escape(const std::string & value) {
+    static const char hex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(value.size() + 2);
+    for (unsigned char c : value) {
+        switch (c) {
+            case '\"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    out += "\\u00";
+                    out.push_back(hex[(c >> 4) & 0xF]);
+                    out.push_back(hex[c & 0xF]);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+static std::string json_string(const std::string & value) {
+    return "\"" + json_escape(value) + "\"";
+}
+
+static std::string native_result_json(const NativeModelResult & result) {
+    std::string json = "{";
+    json += "\"ok\":" + std::string(result.ok ? "true" : "false");
+    json += ",\"errorCode\":" + json_string(result.error_code);
+    json += ",\"errorMessage\":" + json_string(result.error_message);
+    json += ",\"architecture\":" + json_string(result.info.architecture);
+    json += ",\"expertCount\":" + std::to_string(result.info.expert_count);
+    json += ",\"topK\":" + std::to_string(result.info.expert_used_count);
+    json += ",\"contextSize\":" + std::to_string(result.context_size);
+    json += ",\"requestedContextSize\":" + std::to_string(result.requested_context);
+    json += ",\"batchSize\":" + std::to_string(result.batch_size);
+    json += ",\"memoryEstimateBytes\":" + std::to_string(result.admission.memory_estimate_bytes);
+    json += ",\"weightsBytes\":" + std::to_string(result.info.file_size);
+    json += ",\"kvCacheBytes\":" + std::to_string(result.admission.kv_cache_bytes);
+    json += ",\"availableRamBytes\":" + std::to_string(result.available_ram_bytes);
+    json += ",\"mmap\":" + std::string(result.mmap_used ? "true" : "false");
+    json += ",\"mmapPlanned\":" + std::string(result.mmap_planned ? "true" : "false");
+    json += ",\"modelLoaded\":" + std::string(result.model_loaded ? "true" : "false");
+    json += ",\"nativeResources\":" + std::to_string(result.native_resources);
+    json += "}";
+    return json;
+}
+
+static std::string chat_diagnostics_json(const llama_android::ChatTemplateDiagnostic & diagnostic) {
+    std::string json = "{";
+    json += "\"ok\":true";
+    json += ",\"modelLoaded\":" + std::string(diagnostic.model_loaded ? "true" : "false");
+    json += ",\"modelVocabOnly\":" + std::string(diagnostic.model_vocab_only ? "true" : "false");
+    json += ",\"inferenceRun\":" + std::string(diagnostic.inference_run ? "true" : "false");
+    json += ",\"effectiveNativeAvailable\":" +
+            std::string(diagnostic.effective_native_available ? "true" : "false");
+    json += ",\"templatePresent\":" + std::string(diagnostic.template_present ? "true" : "false");
+    json += ",\"templateRequiredBytes\":" + std::to_string(diagnostic.template_required_bytes);
+    json += ",\"truncatedByB3600Buffer\":" +
+            std::string(diagnostic.truncated_by_b3600_buffer ? "true" : "false");
+    json += ",\"templateFnv1a64\":" + json_string(diagnostic.template_fnv1a64);
+    // This is model-provided metadata, not an application message. It lets the
+    // exact GGUF template be compared with the official tokenizer template.
+    json += ",\"templateText\":" + json_string(diagnostic.template_text);
+    json += ",\"selectedTemplate\":" + json_string(diagnostic.selected_template);
+    json += ",\"apiResult\":" + std::to_string(diagnostic.api_result);
+    json += ",\"apiRedactedPrompt\":" + json_string(diagnostic.api_redacted_prompt);
+    json += ",\"redactedPrompt\":" + json_string(diagnostic.redacted_prompt);
+
+    json += ",\"specialTokens\":[";
+    for (size_t i = 0; i < diagnostic.special_tokens.size(); ++i) {
+        if (i != 0) json += ",";
+        const auto & token = diagnostic.special_tokens[i];
+        json += "{\"name\":" + json_string(token.name);
+        json += ",\"id\":" + std::to_string(token.id);
+        json += ",\"isEog\":" + std::string(token.is_eog ? "true" : "false") + "}";
+    }
+    json += "]";
+
+    json += ",\"stopTokens\":[";
+    for (size_t i = 0; i < diagnostic.stop_tokens.size(); ++i) {
+        if (i != 0) json += ",";
+        const auto & stop = diagnostic.stop_tokens[i];
+        json += "{\"marker\":" + json_string(stop.marker) + ",\"ids\":[";
+        for (size_t j = 0; j < stop.ids.size(); ++j) {
+            if (j != 0) json += ",";
+            json += std::to_string(stop.ids[j]);
+        }
+        json += "],\"singleTokenEog\":" +
+                std::string(stop.single_token_eog ? "true" : "false");
+        json += ",\"tokenizationOk\":" +
+                std::string(stop.tokenization_ok ? "true" : "false");
+        json += ",\"error\":" + std::to_string(stop.error) + "}";
+    }
+    json += "]";
+    json += ",\"eomTokenId\":" + std::to_string(diagnostic.eom_token_id);
+    json += ",\"eomIsEog\":" + std::string(diagnostic.eom_is_eog ? "true" : "false");
+    json += "}";
+    return json;
+}
+
+static NativeModelResult native_error(
+    const std::string & code,
+    const std::string & message,
+    int requested_context = 0,
+    uint64_t available_ram_bytes = 0
+) {
+    NativeModelResult result;
+    result.ok = false;
+    result.error_code = code;
+    result.error_message = message;
+    result.requested_context = requested_context;
+    result.available_ram_bytes = available_ram_bytes;
+    return result;
+}
+
+static void free_global_model() {
+    if (g_context) {
+        llama_free(g_context);
+        g_context = nullptr;
+    }
+    if (g_model) {
+        llama_free_model(g_model);
+        g_model = nullptr;
+    }
+    g_loaded_result = NativeModelResult();
+}
+
+static bool load_progress_callback(float progress, void * user_data) {
+    (void) progress;
+    auto * stop_requested = static_cast<std::atomic<bool> *>(user_data);
+    return stop_requested == nullptr || !stop_requested->load(std::memory_order_relaxed);
+}
+
+static NativeModelResult inspect_model_result(
+    const std::string & path,
+    int requested_context,
+    uint64_t available_ram_bytes,
+    const std::atomic<bool> * cancel_requested
+) {
+    NativeModelResult result = native_error("E_GGUF_INVALID", "GGUF inspection failed",
+                                             requested_context, available_ram_bytes);
+    auto preflight = llama_android::inspect_gguf(path, cancel_requested);
+    result.info = std::move(preflight.info);
+    if (!preflight.ok) {
+        result.error_code = preflight.error_code;
+        result.error_message = preflight.error_message;
+        return result;
+    }
+
+    result.ok = true;
+    result.error_code = "NONE";
+    result.error_message.clear();
+    if (result.info.architecture != "qwen2moe") {
+        // Existing dense models retain their legacy loader path.
+        return result;
+    }
+
+    std::string validation_code;
+    std::string validation_message;
+    if (!llama_android::validate_qwen2moe(result.info, validation_code, validation_message)) {
+        result.ok = false;
+        result.error_code = validation_code;
+        result.error_message = validation_message;
+        return result;
+    }
+
+    result.admission = llama_android::admit_qwen2moe_memory(
+        result.info, requested_context, available_ram_bytes
+    );
+    result.available_ram_bytes = result.admission.available_ram_bytes;
+    result.context_size = result.admission.context_size;
+    result.batch_size = result.admission.batch_size;
+    result.mmap_planned = true; // MoE never retries with use_mmap=false
+    result.mmap_used = false;   // becomes true only after the model is actually loaded
+    if (!result.admission.ok) {
+        result.ok = false;
+        result.error_code = result.admission.error_code;
+        result.error_message = result.admission.error_message;
+    }
+    return result;
+}
 
 static void llama_log_callback_capture(enum ggml_log_level level, const char * text, void * user_data) {
     (void) user_data;
@@ -35,6 +252,60 @@ static void llama_log_callback_capture(enum ggml_log_level level, const char * t
             LOGI("%s", text);
         }
     }
+}
+
+// The inspector renders fixed placeholders, so neither user nor system message
+// text can reach logcat through this function.
+static void log_chat_template_diagnostic(
+    const llama_android::ChatTemplateDiagnostic & diagnostic,
+    bool include_prompt
+) {
+    if (!include_prompt) {
+        const std::string fingerprint = diagnostic.template_fnv1a64.empty()
+            ? "none" : diagnostic.template_fnv1a64;
+        LOGI(
+            "GGUF_CHAT template_present=%d template_bytes=%d truncated_by_b3600=%d fnv1a64=%s",
+            diagnostic.template_present ? 1 : 0,
+            diagnostic.template_required_bytes,
+            diagnostic.truncated_by_b3600_buffer ? 1 : 0,
+            fingerprint.c_str()
+        );
+        for (const auto & token : diagnostic.special_tokens) {
+            LOGI(
+                "GGUF_STOP %s id=%d eog=%d",
+                token.name.c_str(), token.id, token.is_eog ? 1 : 0
+            );
+        }
+        for (size_t i = 0; i < diagnostic.stop_tokens.size(); ++i) {
+            const auto & stop = diagnostic.stop_tokens[i];
+            std::string ids;
+            for (size_t j = 0; j < stop.ids.size(); ++j) {
+                if (j != 0) ids += ",";
+                ids += std::to_string(stop.ids[j]);
+            }
+            LOGI(
+                "GGUF_STOP marker=%s ids=%s single_token_eog=%d tokenization_ok=%d error=%d",
+                stop.marker.c_str(), ids.c_str(),
+                stop.single_token_eog ? 1 : 0, stop.tokenization_ok ? 1 : 0, stop.error
+            );
+        }
+        return;
+    }
+
+    LOGI(
+        "GGUF_CHAT selected=%s api_result=%d template_present=%d truncated_by_b3600=%d",
+        diagnostic.selected_template.c_str(), diagnostic.api_result,
+        diagnostic.template_present ? 1 : 0,
+        diagnostic.truncated_by_b3600_buffer ? 1 : 0
+    );
+    std::string api_prompt = llama_android::diagnostic_escape(diagnostic.api_redacted_prompt);
+    const bool api_truncated = api_prompt.size() > 3500;
+    if (api_truncated) api_prompt.resize(3500);
+    LOGI("GGUF_API_PROMPT redacted=%s truncated=%d", api_prompt.c_str(), api_truncated ? 1 : 0);
+    std::string prompt = llama_android::diagnostic_escape(diagnostic.redacted_prompt);
+    const bool truncated = prompt.size() > 3500;
+    if (truncated) prompt.resize(3500);
+    LOGI("GGUF_PROMPT redacted=%s truncated=%d", prompt.c_str(), truncated ? 1 : 0);
 }
 
 /**
@@ -197,6 +468,214 @@ static void batch_add_token(struct llama_batch & batch, llama_token id, llama_po
     batch.n_tokens++;
 }
 
+static NativeModelResult load_model_with_capabilities(
+    JNIEnv * env,
+    jstring model_path,
+    jint n_ctx,
+    jint n_threads,
+    jlong available_ram_bytes
+) {
+    // Stop the previous generation/load before waiting for the native mutex.
+    // The progress callback observes g_load_cancel_requested during weight I/O.
+    g_stop_requested.store(true);
+    g_load_cancel_requested.store(true);
+    std::lock_guard<std::mutex> lock(g_llama_mutex);
+    g_stop_requested.store(false);
+    g_load_cancel_requested.store(false);
+    g_last_error.clear();
+    free_global_model();
+
+    NativeModelResult result = native_error("E_GGUF_INVALID", "GGUF inspection failed", n_ctx);
+    std::string path = jstring_to_utf8(env, model_path);
+    if (path.empty()) {
+        result.error_code = "E_GGUF_OPEN";
+        result.error_message = "Не удалось прочитать путь к файлу модели";
+        return result;
+    }
+
+    const uint64_t available_ram = available_ram_bytes > 0
+        ? static_cast<uint64_t>(available_ram_bytes) : 0;
+    result = inspect_model_result(path, n_ctx, available_ram, &g_load_cancel_requested);
+    if (!result.ok) return result;
+
+    const bool is_qwen2moe = result.info.architecture == "qwen2moe";
+    if (is_qwen2moe && !llama_supports_mmap()) {
+        // b3600 silently disables mmap on unsupported platforms. Refuse that
+        // fallback for large MoE instead of allowing an unmapped RAM copy.
+        result.ok = false;
+        result.error_code = "E_MMAP_UNSUPPORTED";
+        result.error_message = "qwen2moe requires mmap on this device";
+        return result;
+    }
+    // Keep the legacy dense-file size guard. MoE admission uses the real file
+    // size and never treats a small/empty file as a valid model.
+    if (!is_qwen2moe && result.info.file_size < 1024 * 1024) {
+        result.ok = false;
+        result.error_code = "E_GGUF_INVALID";
+        result.error_message = "Файл поврежден или недокачан";
+        return result;
+    }
+
+    // Tensor descriptors are needed only for validation/admission. Do not retain
+    // a potentially large map in the process-wide last-load status.
+    result.info.tensors.clear();
+    result.info.tensors.rehash(0);
+
+    llama_model_params model_params = llama_model_default_params();
+    model_params.n_gpu_layers = 0; // CPU is the only backend in this MVP
+    model_params.use_mmap = true;
+    model_params.use_mlock = false;
+    model_params.check_tensors = false;
+    model_params.progress_callback = load_progress_callback;
+    model_params.progress_callback_user_data = &g_load_cancel_requested;
+
+    auto load_weights = [&](bool use_mmap) -> llama_model * {
+        g_last_error.clear();
+        model_params.use_mmap = use_mmap;
+        return llama_load_model_from_file(path.c_str(), model_params);
+    };
+
+    llama_model * new_model = load_weights(true);
+    bool used_mmap = true;
+    if (new_model == nullptr && !is_qwen2moe && !g_load_cancel_requested.load()) {
+        // Preserve the historical dense fallback. It is deliberately unreachable
+        // for qwen2moe, where an unmapped copy can exhaust large-MoE RAM.
+        used_mmap = false;
+        new_model = load_weights(false);
+    }
+
+    if (new_model == nullptr) {
+        if (g_load_cancel_requested.load()) {
+            result.ok = false;
+            result.error_code = "E_CANCELLED";
+            result.error_message = "Загрузка модели отменена";
+        } else {
+            result.ok = false;
+            result.error_code = "E_MODEL_LOAD";
+            result.error_message = "Ошибка llama_load_model_from_file: " +
+                (g_last_error.empty() ? std::string("неверный формат GGUF или поврежденный файл") : g_last_error);
+        }
+        return result;
+    }
+    if (g_load_cancel_requested.load()) {
+        llama_free_model(new_model);
+        result.ok = false;
+        result.error_code = "E_CANCELLED";
+        result.error_message = "Загрузка модели отменена";
+        return result;
+    }
+
+    struct ContextAttempt {
+        int context_size;
+        llama_android::MemoryAdmissionResult admission;
+    };
+    std::vector<ContextAttempt> context_attempts;
+    const int requested_context = n_ctx > 0 ? n_ctx : 4096;
+
+    if (is_qwen2moe) {
+        // Admission has already rejected every larger context. If context
+        // allocation still fails, only try smaller contexts that independently
+        // pass admission; never weaken mmap or metadata validation.
+        bool selected_seen = false;
+        for (int candidate : result.admission.context_candidates) {
+            if (!selected_seen) {
+                if (candidate != result.admission.context_size) continue;
+                selected_seen = true;
+            }
+            auto admission = llama_android::admit_qwen2moe_memory(
+                result.info, candidate, available_ram
+            );
+            if (!admission.ok || admission.context_size <= 0) continue;
+            context_attempts.push_back({admission.context_size, std::move(admission)});
+        }
+        if (context_attempts.empty()) {
+            llama_free_model(new_model);
+            result.ok = false;
+            result.error_code = "E_MEMORY_INSUFFICIENT";
+            result.error_message = "Нет контекста, прошедшего проверку памяти";
+            return result;
+        }
+    } else {
+        // Legacy dense context fallback: 4096 -> 2048 -> 1024 -> 512.
+        context_attempts.push_back({requested_context, {}});
+        for (int fallback : {2048, 1024, 512}) {
+            if (fallback < requested_context) {
+                context_attempts.push_back({fallback, {}});
+            }
+        }
+    }
+
+    llama_context * new_context = nullptr;
+    llama_android::MemoryAdmissionResult actual_admission;
+    for (const auto & attempt : context_attempts) {
+        if (g_load_cancel_requested.load()) {
+            llama_free_model(new_model);
+            result.ok = false;
+            result.error_code = "E_CANCELLED";
+            result.error_message = "Загрузка модели отменена";
+            return result;
+        }
+
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx = static_cast<uint32_t>(attempt.context_size);
+        if (is_qwen2moe) {
+            ctx_params.n_batch = static_cast<uint32_t>(attempt.admission.batch_size);
+            ctx_params.n_ubatch = std::min<uint32_t>(512, ctx_params.n_batch);
+            // Keep the allocation assumptions in admit_qwen2moe_memory()
+            // explicit: default b3600 CPU K/V are F16 and flash attention is off.
+            ctx_params.type_k = GGML_TYPE_F16;
+            ctx_params.type_v = GGML_TYPE_F16;
+            ctx_params.flash_attn = false;
+        } else {
+            ctx_params.n_batch = 512;
+        }
+        ctx_params.n_threads = n_threads > 0 ? n_threads : 2;
+        ctx_params.n_threads_batch = n_threads > 0 ? n_threads : 2;
+
+        new_context = llama_new_context_with_model(new_model, ctx_params);
+        if (new_context != nullptr) {
+            actual_admission = attempt.admission;
+            break;
+        }
+    }
+
+    if (new_context == nullptr) {
+        llama_free_model(new_model);
+        result.ok = false;
+        result.error_code = g_load_cancel_requested.load() ? "E_CANCELLED" : "E_CONTEXT_CREATE";
+        result.error_message = g_load_cancel_requested.load()
+            ? "Загрузка модели отменена"
+            : "Недостаточно памяти для создания контекста: " + g_last_error;
+        return result;
+    }
+    if (g_load_cancel_requested.load()) {
+        llama_free(new_context);
+        llama_free_model(new_model);
+        result.ok = false;
+        result.error_code = "E_CANCELLED";
+        result.error_message = "Загрузка модели отменена";
+        return result;
+    }
+
+    if (is_qwen2moe) result.admission = std::move(actual_admission);
+    result.model_loaded = true;
+    result.mmap_used = used_mmap;
+    result.mmap_planned = true;
+    result.context_size = static_cast<int>(llama_n_ctx(new_context));
+    result.batch_size = static_cast<int>(llama_n_batch(new_context));
+    result.ok = true;
+    result.error_code = "NONE";
+    result.error_message.clear();
+
+    // Publish only a complete model + context pair. All other JNI operations
+    // hold g_llama_mutex, so they cannot observe a half-initialized pair.
+    g_model = new_model;
+    g_context = new_context;
+    result.native_resources = 2;
+    g_loaded_result = result;
+    return result;
+}
+
 extern "C" {
 
 JNIEXPORT jboolean JNICALL
@@ -218,118 +697,138 @@ Java_com_klischa_llmnotes_LlamaBridge_nativeLoadModel(
     jint n_threads
 ) {
     (void) thiz;
-    g_stop_requested.store(true);
+    // Compatibility wrapper for existing callers. New Kotlin code uses the
+    // structured API below so it can receive the selected context and MoE metadata.
+    NativeModelResult result = load_model_with_capabilities(
+        env, model_path, n_ctx, n_threads, 0
+    );
+    return utf8_to_jstring(env, result.ok ? "" : result.error_message);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_klischa_llmnotes_LlamaBridge_nativePreflightModel(
+    JNIEnv *env,
+    jobject thiz,
+    jstring model_path,
+    jint n_ctx,
+    jlong available_ram_bytes
+) {
+    (void) thiz;
     std::lock_guard<std::mutex> lock(g_llama_mutex);
-    g_stop_requested.store(false);
-    g_last_error.clear();
-
-    std::string path_str = jstring_to_utf8(env, model_path);
-    if (path_str.empty()) {
-        return utf8_to_jstring(env, "Не удалось прочитать путь к файлу модели");
-    }
-    const char *path = path_str.c_str();
-
-    LOGI("Загрузка модели из: %s (контекст: %d, потоков: %d)", path, n_ctx, n_threads);
-
-    // 1. Проверка существования и размера файла
-    struct stat st;
-    bool stat_ok = false;
-    if (strncmp(path, "/proc/self/fd/", 14) == 0) {
-        int fd = atoi(path + 14);
-        stat_ok = (fstat(fd, &st) == 0);
+    const uint64_t available_ram = available_ram_bytes > 0
+        ? static_cast<uint64_t>(available_ram_bytes) : 0;
+    const std::string path = jstring_to_utf8(env, model_path);
+    NativeModelResult result = native_error(
+        "E_GGUF_INVALID", "GGUF inspection failed", n_ctx, available_ram
+    );
+    if (path.empty()) {
+        result.error_code = "E_GGUF_OPEN";
+        result.error_message = "Не удалось прочитать путь к файлу модели";
     } else {
-        stat_ok = (stat(path, &st) == 0);
+        std::atomic<bool> cancel_requested(false);
+        result = inspect_model_result(path, n_ctx, available_ram, &cancel_requested);
     }
+    result.native_resources = (g_model != nullptr ? 1 : 0) + (g_context != nullptr ? 1 : 0);
+    return utf8_to_jstring(env, native_result_json(result));
+}
 
-    if (!stat_ok) {
-        FILE * f = fopen(path, "rb");
-        if (!f) {
-            std::string err = "Не удалось открыть файл: " + std::string(strerror(errno));
-            LOGE("%s (%s)", err.c_str(), path);
-            return utf8_to_jstring(env, err);
-        }
-        fseek(f, 0, SEEK_END);
-        st.st_size = ftell(f);
-        fclose(f);
+JNIEXPORT jstring JNICALL
+Java_com_klischa_llmnotes_LlamaBridge_nativeLoadModelWithCapabilities(
+    JNIEnv *env,
+    jobject thiz,
+    jstring model_path,
+    jint n_ctx,
+    jint n_threads,
+    jlong available_ram_bytes
+) {
+    (void) thiz;
+    NativeModelResult result = load_model_with_capabilities(
+        env, model_path, n_ctx, n_threads, available_ram_bytes
+    );
+    return utf8_to_jstring(env, native_result_json(result));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_klischa_llmnotes_LlamaBridge_nativeGetModelStatus(JNIEnv *env, jobject thiz) {
+    (void) thiz;
+    std::lock_guard<std::mutex> lock(g_llama_mutex);
+    NativeModelResult result = g_loaded_result;
+    result.native_resources = (g_model != nullptr ? 1 : 0) + (g_context != nullptr ? 1 : 0);
+    result.model_loaded = g_model != nullptr && g_context != nullptr;
+    result.ok = result.model_loaded;
+    if (!result.model_loaded) {
+        result.error_code = "E_MODEL_NOT_LOADED";
+        result.error_message = "Модель не загружена";
+    } else {
+        result.error_code = "NONE";
+        result.error_message.clear();
+        result.context_size = static_cast<int>(llama_n_ctx(g_context));
+        result.batch_size = static_cast<int>(llama_n_batch(g_context));
     }
+    return utf8_to_jstring(env, native_result_json(result));
+}
 
-    if (st.st_size < 1024 * 1024) {
-        std::string err = "Файл поврежден или недокачан (размер: " + std::to_string(st.st_size / 1024) + " КБ)";
-        LOGE("%s", err.c_str());
-        return utf8_to_jstring(env, err);
-    }
-
-    // Освобождение ранее загруженных ресурсов
-    if (g_context) {
-        llama_free(g_context);
-        g_context = nullptr;
-    }
-    if (g_model) {
-        llama_free_model(g_model);
-        g_model = nullptr;
-    }
-
-    // 2. Загрузка модели (use_mmap = true, при ошибке — use_mmap = false)
-    llama_model_params model_params = llama_model_default_params();
-    model_params.use_mmap = true;
-    model_params.use_mlock = false;
-
-    g_model = llama_load_model_from_file(path, model_params);
-    if (!g_model) {
-        LOGI("Загрузка с use_mmap=true не удалась, повторная попытка с use_mmap=false...");
-        g_last_error.clear();
-        model_params.use_mmap = false;
-        g_model = llama_load_model_from_file(path, model_params);
-    }
-
-    if (!g_model) {
-        std::string err = "Ошибка llama_load_model_from_file: " + (g_last_error.empty() ? "неверный формат GGUF или поврежденный файл" : g_last_error);
-        LOGE("%s", err.c_str());
-        return utf8_to_jstring(env, err);
-    }
-
-    // 3. Создание контекста с адаптивным размером (4096 -> 2048 -> 1024 -> 512)
-    int target_ctx = n_ctx > 0 ? n_ctx : 4096;
-    std::vector<int> ctx_attempts;
-    ctx_attempts.push_back(target_ctx);
-    for (int fallback_ctx : { 2048, 1024, 512 }) {
-        if (fallback_ctx < target_ctx) {
-            ctx_attempts.push_back(fallback_ctx);
-        }
-    }
-
-    for (int ctx_size : ctx_attempts) {
-        llama_context_params ctx_params = llama_context_default_params();
-        ctx_params.n_ctx = ctx_size;
-        ctx_params.n_batch = 512;
-        ctx_params.n_threads = n_threads > 0 ? n_threads : 2;
-        ctx_params.n_threads_batch = n_threads > 0 ? n_threads : 2;
-
-        g_context = llama_new_context_with_model(g_model, ctx_params);
-        if (g_context) {
-            LOGI("Контекст llama успешно создан (n_ctx = %d)!", ctx_size);
-            break;
-        }
-    }
-
-    if (!g_context) {
-        llama_free_model(g_model);
-        g_model = nullptr;
-        std::string err = "Недостаточно памяти для создания контекста: " + g_last_error;
-        LOGE("%s", err.c_str());
-        return utf8_to_jstring(env, err);
-    }
-
-    LOGI("Модель успешно загружена в память!");
-    return utf8_to_jstring(env, "");
+JNIEXPORT jint JNICALL
+Java_com_klischa_llmnotes_LlamaBridge_nativeGetNativeResourceCount(JNIEnv *env, jobject thiz) {
+    (void) env;
+    (void) thiz;
+    std::lock_guard<std::mutex> lock(g_llama_mutex);
+    return static_cast<jint>((g_model != nullptr ? 1 : 0) + (g_context != nullptr ? 1 : 0));
 }
 
 JNIEXPORT void JNICALL
 Java_com_klischa_llmnotes_LlamaBridge_nativeStop(JNIEnv *env, jobject thiz) {
     (void) env;
     (void) thiz;
-    LOGI("Запрос на прерывание инференса");
+    LOGI("Запрос на прерывание инференса или загрузки");
     g_stop_requested.store(true);
+    g_load_cancel_requested.store(true);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_klischa_llmnotes_LlamaBridge_nativeInspectChatTemplate(
+    JNIEnv *env,
+    jobject thiz,
+    jstring model_path
+) {
+    (void) thiz;
+    std::lock_guard<std::mutex> lock(g_llama_mutex);
+    const std::string path = jstring_to_utf8(env, model_path);
+    if (path.empty()) {
+        return utf8_to_jstring(env, "{\"ok\":false,\"errorCode\":\"E_GGUF_OPEN\",\"inferenceRun\":false}");
+    }
+
+    // SAF supplies /proc/self/fd/<fd>. Keep the descriptor open in Kotlin and
+    // load only metadata/vocabulary here. No context, weights decode, or
+    // inference is created, and the path itself is never returned in JSON.
+    llama_backend_init();
+    llama_model_params params = llama_model_default_params();
+    params.n_gpu_layers = 0;
+    params.vocab_only = true;
+    params.use_mmap = false;
+    params.use_mlock = false;
+    params.check_tensors = false;
+    llama_model * model = llama_load_model_from_file(path.c_str(), params);
+    if (model == nullptr) {
+        return utf8_to_jstring(env, "{\"ok\":false,\"errorCode\":\"E_MODEL_LOAD\",\"inferenceRun\":false}");
+    }
+
+    std::string json;
+    try {
+        // Only fixed role names are supplied. Message contents are constants
+        // inside the inspector, so no application user text can enter JSON.
+        const std::vector<std::string> roles = {"system", "user", "assistant", "user"};
+        auto diagnostic = llama_android::inspect_chat_template(model, roles);
+        diagnostic.model_vocab_only = true;
+        diagnostic.inference_run = false;
+        log_chat_template_diagnostic(diagnostic, true);
+        json = chat_diagnostics_json(diagnostic);
+    } catch (...) {
+        llama_free_model(model);
+        return utf8_to_jstring(env, "{\"ok\":false,\"errorCode\":\"E_INSPECTION\",\"inferenceRun\":false}");
+    }
+    llama_free_model(model);
+    return utf8_to_jstring(env, json);
 }
 
 JNIEXPORT void JNICALL
@@ -338,15 +837,9 @@ Java_com_klischa_llmnotes_LlamaBridge_nativeUnload(JNIEnv *env, jobject thiz) {
     (void) thiz;
     LOGI("Выгрузка модели и освобождение памяти");
     g_stop_requested.store(true);
+    g_load_cancel_requested.store(true);
     std::lock_guard<std::mutex> lock(g_llama_mutex);
-    if (g_context) {
-        llama_free(g_context);
-        g_context = nullptr;
-    }
-    if (g_model) {
-        llama_free_model(g_model);
-        g_model = nullptr;
-    }
+    free_global_model();
 }
 
 JNIEXPORT jstring JNICALL
@@ -500,14 +993,20 @@ Java_com_klischa_llmnotes_LlamaBridge_nativeGenerate(
     jobject callback_obj
 ) {
     (void) thiz;
+    std::lock_guard<std::recursive_mutex> call_lock(g_generation_call_mutex);
     std::lock_guard<std::mutex> lock(g_llama_mutex);
+    g_last_generated_count = 0;
+    g_last_generation_ok = false;
     if (!g_model || !g_context) {
         LOGE("Модель не инициализирована!");
         return utf8_to_jstring(env, "Ошибка: модель не загружена.");
     }
 
     std::string prompt = jstring_to_utf8(env, prompt_str);
-    if (prompt.empty()) return utf8_to_jstring(env, "");
+    if (prompt.empty()) {
+        g_last_generation_ok = true;
+        return utf8_to_jstring(env, "");
+    }
 
     g_stop_requested.store(false);
 
@@ -555,6 +1054,7 @@ Java_com_klischa_llmnotes_LlamaBridge_nativeGenerate(
         if (g_stop_requested.load()) {
             llama_batch_free(batch);
             if (callback_class) env->DeleteLocalRef(callback_class);
+            g_last_generation_ok = true;
             return utf8_to_jstring(env, "");
         }
         batch.n_tokens = 0;
@@ -723,7 +1223,29 @@ Java_com_klischa_llmnotes_LlamaBridge_nativeGenerate(
 
     llama_batch_free(batch);
     if (callback_class) env->DeleteLocalRef(callback_class);
+    g_last_generated_count = generated_count;
+    g_last_generation_ok = true;
     return utf8_to_jstring(env, full_response);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_klischa_llmnotes_LlamaBridge_nativeGenerateWithCount(
+    JNIEnv *env,
+    jobject thiz,
+    jstring prompt_str,
+    jint max_tokens,
+    jfloat temperature,
+    jfloat top_p,
+    jobject callback_obj
+) {
+    // nativeGenerate takes the same recursive lock. Holding it here keeps the
+    // last count associated with this invocation until it has been read.
+    std::lock_guard<std::recursive_mutex> call_lock(g_generation_call_mutex);
+    jstring ignored_response = Java_com_klischa_llmnotes_LlamaBridge_nativeGenerate(
+        env, thiz, prompt_str, max_tokens, temperature, top_p, callback_obj
+    );
+    if (ignored_response != nullptr) env->DeleteLocalRef(ignored_response);
+    return g_last_generation_ok ? static_cast<jint>(g_last_generated_count) : static_cast<jint>(-1);
 }
 
 } // extern "C"

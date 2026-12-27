@@ -22,7 +22,7 @@ class ChatDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_
 
     companion object {
         private const val DATABASE_NAME = "llm_chats.db"
-        private const val DATABASE_VERSION = 1
+        private const val DATABASE_VERSION = 2
 
         private const val TABLE_CHATS = "chats"
         private const val COL_CHAT_ID = "id"
@@ -37,6 +37,32 @@ class ChatDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_
         private const val COL_MSG_TEXT = "text"
         private const val COL_MSG_TIME = "timestamp"
         private const val COL_MSG_TPS = "tokens_per_sec"
+
+        private const val TABLE_TODOS = "todo"
+        private const val COL_TODO_ID = "id"
+        private const val COL_TODO_CHAT_ID = "chat_id"
+        private const val COL_TODO_TITLE = "title"
+        private const val COL_TODO_STATUS = "status"
+        private const val COL_TODO_POSITION = "position"
+        private const val COL_TODO_UPDATED = "updated_at"
+
+        private fun createTodoTable(db: SQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS $TABLE_TODOS (
+                    $COL_TODO_ID TEXT NOT NULL,
+                    $COL_TODO_CHAT_ID TEXT NOT NULL,
+                    $COL_TODO_TITLE TEXT NOT NULL,
+                    $COL_TODO_STATUS TEXT NOT NULL,
+                    $COL_TODO_POSITION INTEGER NOT NULL,
+                    $COL_TODO_UPDATED INTEGER NOT NULL,
+                    PRIMARY KEY($COL_TODO_CHAT_ID, $COL_TODO_ID),
+                    FOREIGN KEY($COL_TODO_CHAT_ID) REFERENCES $TABLE_CHATS($COL_CHAT_ID) ON DELETE CASCADE
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_todo_chat ON $TABLE_TODOS($COL_TODO_CHAT_ID, $COL_TODO_POSITION)")
+        }
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -64,12 +90,12 @@ class ChatDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_msg_chat ON $TABLE_MESSAGES($COL_MSG_CHAT_ID)")
+        createTodoTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_MESSAGES")
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_CHATS")
-        onCreate(db)
+        // v1 -> v2 добавляет только todo. История чатов и сообщений сохраняется.
+        if (oldVersion < 2) createTodoTable(db)
     }
 
     override fun onConfigure(db: SQLiteDatabase) {
@@ -133,8 +159,78 @@ class ChatDatabaseHelper(context: Context) : SQLiteOpenHelper(context, DATABASE_
 
     fun deleteSession(id: String) {
         val db = writableDatabase
+        db.delete(TABLE_TODOS, "$COL_TODO_CHAT_ID = ?", arrayOf(id))
         db.delete(TABLE_MESSAGES, "$COL_MSG_CHAT_ID = ?", arrayOf(id))
         db.delete(TABLE_CHATS, "$COL_CHAT_ID = ?", arrayOf(id))
+    }
+
+    /** Возвращает задачи чата в порядке, в котором модель их передала. */
+    fun getTodos(chatId: String): List<TodoItem> {
+        val list = mutableListOf<TodoItem>()
+        val db = readableDatabase
+        val cursor = db.query(
+            TABLE_TODOS,
+            null,
+            "$COL_TODO_CHAT_ID = ?",
+            arrayOf(chatId),
+            null,
+            null,
+            "$COL_TODO_POSITION ASC"
+        )
+        cursor.use {
+            val idIdx = it.getColumnIndexOrThrow(COL_TODO_ID)
+            val titleIdx = it.getColumnIndexOrThrow(COL_TODO_TITLE)
+            val statusIdx = it.getColumnIndexOrThrow(COL_TODO_STATUS)
+            val positionIdx = it.getColumnIndexOrThrow(COL_TODO_POSITION)
+            val updatedIdx = it.getColumnIndexOrThrow(COL_TODO_UPDATED)
+            while (it.moveToNext()) {
+                list.add(
+                    TodoItem(
+                        id = it.getString(idIdx),
+                        title = it.getString(titleIdx),
+                        status = TodoStatus.fromWire(it.getString(statusIdx)) ?: TodoStatus.PENDING,
+                        position = it.getInt(positionIdx),
+                        updatedAt = it.getLong(updatedIdx)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    /** Атомарно заменяет весь список задач чата (контракт todo_write). */
+    fun replaceTodos(chatId: String, items: List<TodoItem>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete(TABLE_TODOS, "$COL_TODO_CHAT_ID = ?", arrayOf(chatId))
+            for ((index, item) in items.withIndex()) {
+                val values = ContentValues().apply {
+                    put(COL_TODO_ID, item.id)
+                    put(COL_TODO_CHAT_ID, chatId)
+                    put(COL_TODO_TITLE, item.title)
+                    put(COL_TODO_STATUS, item.status.wireValue)
+                    put(COL_TODO_POSITION, index)
+                    put(COL_TODO_UPDATED, item.updatedAt)
+                }
+                val rowId = db.insertWithOnConflict(
+                    TABLE_TODOS,
+                    null,
+                    values,
+                    SQLiteDatabase.CONFLICT_REPLACE
+                )
+                if (rowId == -1L) throw IllegalStateException("Не удалось сохранить задачу '$item.id'")
+            }
+            db.update(
+                TABLE_CHATS,
+                ContentValues().apply { put(COL_CHAT_UPDATED, System.currentTimeMillis()) },
+                "$COL_CHAT_ID = ?",
+                arrayOf(chatId)
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun getMessages(chatId: String): List<ChatMessage> {

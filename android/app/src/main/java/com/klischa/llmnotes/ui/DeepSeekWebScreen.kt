@@ -20,6 +20,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.klischa.llmnotes.agent.AgentExecutionMode
 import com.klischa.llmnotes.web.DeepSeekWebBridge
 import com.klischa.llmnotes.web.DeepSeekWebController
 import kotlinx.coroutines.delay
@@ -46,6 +47,7 @@ fun DeepSeekWebScreen(
     onClose: () -> Unit,
     toolLoopEnabled: Boolean = false,
     enabledTools: Set<String> = DeepSeekWebController.DEFAULT_SAFE_TOOLS,
+    executionMode: AgentExecutionMode = AgentExecutionMode.BUILD,
     systemPrefix: String = "",
     onToolLoopFailure: (String) -> Unit = {},
     onReturnToChat: () -> Unit = {}
@@ -53,6 +55,14 @@ fun DeepSeekWebScreen(
     val context = LocalContext.current
     val controller = remember { DeepSeekWebController(context.applicationContext) }
     val scope = rememberCoroutineScope()
+    val executionModeState = rememberUpdatedState(executionMode)
+    // The web UI must not offer an execution path while PLAN is selected.
+    val effectiveToolLoopEnabled = toolLoopEnabled && executionMode == AgentExecutionMode.BUILD
+    val webSeedPrompt = if (executionMode == AgentExecutionMode.PLAN && systemPrefix.isNotBlank()) {
+        systemPrefix.trimEnd() + "\n\n" + seedPrompt
+    } else {
+        seedPrompt
+    }
 
     var webView by remember { mutableStateOf<WebView?>(null) }
     var isLoggedIn by remember { mutableStateOf(false) }
@@ -89,6 +99,10 @@ fun DeepSeekWebScreen(
 
     /** Единая точка запуска цикла с инструментами. */
     fun startToolLoop() {
+        if (executionMode == AgentExecutionMode.PLAN) {
+            savedHint = "PLAN не разрешает вызовы инструментов"
+            return
+        }
         val w = webView
         if (w == null) {
             savedHint = "Веб-чат ещё не готов — подождите загрузку"
@@ -106,14 +120,19 @@ fun DeepSeekWebScreen(
         savedHint = null
 
         scope.launch {
-            val policy = DeepSeekWebController.ToolPolicy(enabledTools = enabledTools)
+            val policy = DeepSeekWebController.ToolPolicy(
+                enabledTools = enabledTools,
+                executionMode = executionMode
+            )
             val outcome = try {
                 controller.runToolLoop(
                     web = w,
                     userPrompt = seedPrompt,
                     policy = policy,
                     systemPrefix = systemPrefix,
-                    isCancelled = { cancelRequested },
+                    isCancelled = {
+                        cancelRequested || executionModeState.value == AgentExecutionMode.PLAN
+                    },
                     onStatus = { statusText = it },
                     onPartial = { partialText = it }
                 )
@@ -158,7 +177,7 @@ fun DeepSeekWebScreen(
                         Text(
                             text = when {
                                 isRunning -> "Цикл инструментов выполняется"
-                                isLoggedIn && toolLoopEnabled -> "Веб-чат + инструменты"
+                                isLoggedIn && effectiveToolLoopEnabled -> "Веб-чат + инструменты"
                                 isLoggedIn -> "Веб-чат без API-ключа"
                                 else -> "Email/пароль или телефон"
                             },
@@ -177,7 +196,7 @@ fun DeepSeekWebScreen(
                     }
                 },
                 actions = {
-                    if (isLoggedIn && toolLoopEnabled) {
+                    if (isLoggedIn && effectiveToolLoopEnabled) {
                         if (isRunning) {
                             TextButton(onClick = { cancelRequested = true }) {
                                 Text("⏹ Стоп")
@@ -437,13 +456,13 @@ fun DeepSeekWebScreen(
 
     // Однократная передача исходного промпта в поле ввода после авторизации.
     // В режиме инструментов текст отправляет сам цикл — чтобы не дублировать.
-    LaunchedEffect(isLoggedIn, seedPrompt, toolLoopEnabled) {
+    LaunchedEffect(isLoggedIn, seedPrompt, effectiveToolLoopEnabled, webSeedPrompt) {
         if (!isLoggedIn || seeded || seedPrompt.isBlank()) return@LaunchedEffect
-        if (toolLoopEnabled) return@LaunchedEffect
+        if (effectiveToolLoopEnabled) return@LaunchedEffect
         val w = webView ?: return@LaunchedEffect
         // ждём отрисовку SPA-интерфейса чата
         delay(1200)
-        val ok = controller.seedPrompt(w, seedPrompt)
+        val ok = controller.seedPrompt(w, webSeedPrompt)
         if (ok) seeded = true
     }
 }

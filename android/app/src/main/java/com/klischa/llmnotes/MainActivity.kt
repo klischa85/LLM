@@ -25,29 +25,6 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_PREFILL_PROMPT = "extra_prefill_prompt"
     }
 
-    // Лаунчер выбора файла .gguf из проводника Android
-    private val openDocumentLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        uri?.let {
-            try {
-                contentResolver.takePersistableUriPermission(
-                    it,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            } catch (_: Exception) {}
-
-            val directPath = getRealPathFromUri(it)
-            if (directPath != null && File(directPath).canRead() && File(directPath).length() > 0) {
-                viewModel.saveLastModelInfo(directPath, it.toString(), File(directPath).name)
-                viewModel.loadModel(directPath)
-            } else {
-                viewModel.saveLastModelInfo(null, it.toString(), "GGUF Модель")
-                viewModel.loadModelUri(it)
-            }
-        }
-    }
-
     // Универсальный лаунчер выбора файла ЛЮБОГО формата (скриншоты, фото, PDF, Office, архивы, аудио/видео, текст, бинарники)
     private val openAttachmentLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -111,10 +88,7 @@ class MainActivity : ComponentActivity() {
         // 2. Однократный запрос доступа ко всем файлам (не навязываем на каждом запуске)
         checkAndRequestAllFilesAccessOnce()
 
-        // 3. Автоматическая загрузка локальной GGUF модели только в локальном режиме
-        viewModel.tryAutoLoadLastModel()
-
-        // 4. Поддержка передачи текста и файлов из виджета / системного «Поделиться»
+        // 3. Поддержка передачи текста и файлов из виджета / системного «Поделиться»
         handleIncomingIntent(intent)
 
         setContent {
@@ -122,7 +96,7 @@ class MainActivity : ComponentActivity() {
                 ChatScreen(
                     viewModel = viewModel,
                     onSelectModelClick = {
-                        openDocumentLauncher.launch(arrayOf("*/*"))
+                        viewModel.setProviderDialogVisible(true)
                     },
                     onAttachFileClick = {
                         openAttachmentLauncher.launch(arrayOf("*/*"))

@@ -4,13 +4,23 @@ import android.content.Context
 import android.media.MediaScannerConnection
 import android.os.Environment
 import android.util.Log
+import com.klischa.llmnotes.agent.AgentExecutionMode
+import com.klischa.llmnotes.agent.TodoPrompt
+import com.klischa.llmnotes.agent.ToolRegistry
+import com.klischa.llmnotes.agent.ToolRisk
+import com.klischa.llmnotes.data.ChatDatabaseHelper
+import com.klischa.llmnotes.data.TodoItem
+import com.klischa.llmnotes.data.TodoStatus
 import com.klischa.llmnotes.browser.AgentBrowserEngine
+import com.klischa.llmnotes.security.PermissionGate
 import com.klischa.llmnotes.browser.BrowserSearchEngine
 import org.json.JSONObject
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 enum class AgentConfirmationMode(val title: String, val subtitle: String) {
     CONFIRM_DESTRUCTIVE(
@@ -23,7 +33,7 @@ enum class AgentConfirmationMode(val title: String, val subtitle: String) {
     ),
     AUTO(
         "Автоматически",
-        "Операции файлов, браузера и Termux — без пауз; MCP-вызовы без readOnlyHint всё равно требуют отдельного подтверждения"
+        "Операции файлов и браузера — без пауз; MCP без readOnlyHint и опасные команды Termux всё равно требуют подтверждения"
     )
 }
 
@@ -44,8 +54,17 @@ data class AgentToolResult(
     val ok: Boolean,
     val summary: String,
     val output: String,
-    val imageDataUrl: String? = null
+    val imageDataUrl: String? = null,
+    /** App-private full output retained when the inline V2 excerpt was truncated. */
+    val outputPath: String? = null
 )
+
+enum class ToolApprovalDecision {
+    APPROVE_ONCE,
+    APPROVE_SESSION,
+    APPROVE_FOLDER,
+    DENY
+}
 
 data class PendingToolApproval(
     val call: AgentToolCall,
@@ -53,8 +72,24 @@ data class PendingToolApproval(
     val riskLabel: String,
     val targetDisplay: String,
     val detailPreview: String,
-    val isHighRisk: Boolean
-)
+    val isHighRisk: Boolean,
+    val risk: ToolRisk = ToolRisk.UNKNOWN,
+    val canGrantSession: Boolean = false,
+    val canGrantFolder: Boolean = false,
+    val folderPath: String = "",
+    val alwaysConfirm: Boolean = false
+) {
+    val riskClassLabel: String
+        get() = when (risk) {
+            ToolRisk.READ_ONLY -> "Чтение"
+            ToolRisk.WRITE -> "Изменение"
+            ToolRisk.DESTRUCTIVE -> "Необратимое действие"
+            ToolRisk.COMMAND -> "Команда"
+            ToolRisk.BROWSER -> "Действие в браузере"
+            ToolRisk.MCP -> "MCP"
+            ToolRisk.UNKNOWN -> "Неизвестный риск"
+        }
+}
 
 /**
  * Агентный движок работы с файлами на устройстве (/storage/emulated/0) и командами Termux.
@@ -125,9 +160,27 @@ object AgentTools {
      */
     fun buildAgentSystemPrompt(
         termuxStatus: TermuxStatus,
-        searchEngine: BrowserSearchEngine = BrowserSearchEngine.DUCKDUCKGO
+        searchEngine: BrowserSearchEngine = BrowserSearchEngine.DUCKDUCKGO,
+        todos: List<TodoItem> = emptyList(),
+        includeTodoWrite: Boolean = true,
+        executionMode: AgentExecutionMode = AgentExecutionMode.BUILD
     ): String {
+        if (executionMode == AgentExecutionMode.PLAN) {
+            // Do not include the BUILD tool schema, protocol examples, Termux or
+            // browser instructions in PLAN. The engine also blocks every call.
+            return """
+[РЕЖИМ ПЛАНА — БЕЗ ВЫПОЛНЕНИЯ ДЕЙСТВИЙ]
+Не изменяй файлы, задачи, браузер или Termux. Не вызывай инструменты и не открывай сайты.
+Проанализируй задачу и дай пошаговый план с рисками и ожидаемыми результатами.
+Выполнение возможно только после явного переключения пользователя в режим BUILD.
+            """.trimIndent()
+        }
         val rootPath = storageRootCanonical()
+        val todoRule = if (includeTodoWrite) {
+            "- Для планирования и изменения статусов используй todo_write; передавай полный список задач, а не только изменённый элемент.\n"
+        } else {
+            ""
+        }
         val termuxNote = when {
             termuxStatus.isInstalled && termuxStatus.hasRunPermission ->
                 "Termux установлен и готов к выполнению bash/python/git-команд через инструмент run_termux."
@@ -146,55 +199,17 @@ object AgentTools {
 {"tool": "имя_инструмента", "args": { ... }}
 </tool_call>
 
-Доступные инструменты (файлы и Termux):
-1. list_dir — список файлов и папок:
-   args: {"path": "/sdcard/Download", "recursive": false, "max_entries": 100}
-2. read_file — чтение файла (текст с нумерацией строк, а также PDF/DOCX/XLSX/ZIP/изображения):
-   args: {"path": "/sdcard/Documents/note.txt", "offset": 1, "limit": 200}
-3. search_files — поиск файлов по имени и (опционально) по содержимому:
-   args: {"path": "/sdcard/Documents", "query": "отчет", "content_search": false}
-4. file_info — размер, дата изменения, тип файла:
-   args: {"path": "/sdcard/Download/file.txt"}
-5. mkdir — создать папку (включая вложенные):
-   args: {"path": "/sdcard/Documents/MyProject"}
-6. write_file — создать новый файл или перезаписать существующий:
-   args: {"path": "/sdcard/Documents/hello.txt", "content": "Текст файла"}
-7. edit_file — точечная замена фрагмента внутри существующего файла:
-   args: {"path": "/sdcard/Documents/hello.txt", "old_text": "старый текст", "new_text": "новый текст", "replace_all": false}
-8. move_file — переименовать или переместить файл/папку:
-   args: {"source": "/sdcard/Download/a.txt", "destination": "/sdcard/Documents/a.txt"}
-9. delete_file — удалить файл или папку:
-   args: {"path": "/sdcard/Download/temp.txt", "recursive": false}
-10. run_termux — выполнить команду bash/python/git/cli в Termux (возвращает exitCode, stdout, stderr):
-   args: {"command": "python3 --version && ls -la", "workdir": "/storage/emulated/0", "timeout_sec": 35}
+${ToolRegistry.promptSection(includeTodoWrite)}
 
-Доступные инструменты (встроенный интерактивный браузер):
-11. browser_search — поиск в интернете (DuckDuckGo / Google / Яндекс):
-   args: {"query": "поисковый запрос", "engine": "${searchEngine.id}", "max_results": 8}
-12. browser_open — открыть веб-страницу в браузере (рендерит JS и сразу возвращает текст и пронумерованные элементы [1..N]):
-   args: {"url": "https://example.com", "wait_ms": 1400}
-13. browser_read — перечитать текст и список интерактивных элементов [1..N] текущей открытой страницы:
-   args: {"max_chars": 8000, "include_elements": true}
-14. browser_click — нажать на ссылку/кнопку по element_id (из browser_open/browser_read), CSS-селектору или тексту:
-   args: {"element_id": 5} (или {"text": "Подробнее"} или {"selector": "button.next"})
-15. browser_type — ввести текст в поле ввода и опционально нажать Enter:
-   args: {"element_id": 2, "text": "запрос", "press_enter": true, "clear": true}
-16. browser_scroll — прокрутить страницу ("down", "up", "top", "bottom"):
-   args: {"direction": "down", "amount": 700}
-17. browser_back — навигация по истории браузера ("back", "forward", "reload"):
-   args: {"action": "back"}
-18. browser_screenshot — снять скриншот открытой веб-страницы (Vision-модель увидит изображение; опционально сохранить в Download):
-   args: {"save_to_downloads": false}
-19. browser_eval_js — выполнить JavaScript в контексте текущей открытой страницы:
-   args: {"script": "return document.title;"}
+${if (includeTodoWrite) TodoPrompt.section(todos) else ""}
 
-Правила работы агента:
+        Правила работы агента:
 - Если пользователь просит найти информацию в интернете, открыть сайт, проверить новости/цены/документацию или выполнить действие на сайте — СРАЗУ используй инструменты browser_search / browser_open / browser_click / browser_type / browser_read, а не отвечай «у меня нет доступа в интернет».
 - После browser_open и browser_click сразу возвращаются текст и пронумерованные элементы [1..N] — используй их element_id для точных кликов и ввода.
 - Если сайт требует вход в аккаунт или капчу, сообщи пользователю, что он может нажать «🌐 Браузер» в приложении, пройти проверку вручную, и затем продолжить.
 - Если пользователь просит создать, прочитать, изменить, найти или удалить файл, либо выполнить команду — СРАЗУ вызывай нужный инструмент через <tool_call>.
 - Перед edit_file сначала прочитай файл через read_file, чтобы old_text совпал точно.
-- После получения <tool_result> проанализируй результат и либо сделай следующий шаг, либо дай пользователю понятный итоговый ответ на русском языке (со ссылками на источники, если использовался браузер).
+${todoRule}- После получения <tool_result> проанализируй результат и либо сделай следующий шаг, либо дай пользователю понятный итоговый ответ на русском языке (со ссылками на источники, если использовался браузер).
 - Если пользователь отклонил операцию ([Отклонено пользователем]), уважай его решение и не повторяй то же действие без новой просьбы.
         """.trimIndent()
     }
@@ -533,6 +548,21 @@ object AgentTools {
                 if (a.optBoolean("content_search", false)) append("\nПоиск по содержимому: да")
             }
             "file_info", "mkdir" -> "Путь: ${a.optString("path", "")}"
+            "todo_write" -> {
+                val items = a.optJSONArray("todos")
+                if (items == null) "Список задач: (нет массива todos)"
+                else buildString {
+                    append("Задач: ${items.length()}")
+                    for (i in 0 until items.length()) {
+                        val item = items.optJSONObject(i)
+                        if (item != null) {
+                            val title = item.optString("title", "").ifBlank { item.optString("content", "") }
+                            val status = item.optString("status", "pending")
+                            append("\n${i + 1}. [$status] $title")
+                        }
+                    }
+                }
+            }
             "write_file" -> {
                 val p = a.optString("path", "")
                 val content = a.optString("content", "")
@@ -625,10 +655,17 @@ object AgentTools {
         return null
     }
 
+    /** Blacklist Termux имеет приоритет над AUTO и любыми ранее выданными grant. */
+    fun isAlwaysConfirm(call: AgentToolCall): Boolean {
+        return call.tool == "run_termux" &&
+            PermissionGate.isDangerousTermuxCommand(call.args.optString("command"))
+    }
+
     /**
      * Определяет, требуется ли подтверждение пользователя перед выполнением данного инструмента.
      */
     fun needsConfirmation(call: AgentToolCall, mode: AgentConfirmationMode): Boolean {
+        if (isAlwaysConfirm(call)) return true
         // MCP has its explicit policy: declared read-only tools run directly; every other tool asks first,
         // including when the general-purpose agent policy is AUTO.
         if (call.tool == "mcp_call") {
@@ -637,34 +674,44 @@ object AgentTools {
             val toolName = call.args.optString("tool")
             return !McpManager.isReadOnly(serverId, toolName)
         }
+        // Delegation can start a separate model run; always ask before spending resources.
+        if (call.tool == "delegate_task") return true
         if (mode == AgentConfirmationMode.AUTO) return false
 
-        val isReadOnly = call.tool in setOf(
-            "list_dir", "read_file", "search_files", "file_info",
-            "browser_search", "browser_open", "browser_read", "browser_scroll", "browser_back", "browser_screenshot"
-        )
-        if (isReadOnly) return false
+        // todo_write меняет только служебное состояние чата, а не пользовательские файлы.
+        // В обычном режиме агент может обновлять план сам; CONFIRM_ALL по-прежнему спрашивает.
+        if (call.tool == "todo_write") return mode == AgentConfirmationMode.CONFIRM_ALL
+
+        // Класс риска берётся из реестра инструментов (единственный источник правды).
+        val risk = ToolRegistry.riskOf(call.tool)
+        if (risk == ToolRisk.READ_ONLY) return false
 
         if (mode == AgentConfirmationMode.CONFIRM_ALL) return true
 
-        // Режим CONFIRM_DESTRUCTIVE (по умолчанию):
-        return when (call.tool) {
-            "delete_file", "edit_file", "move_file", "run_termux" -> true
-            "browser_eval_js", "browser_type" -> true
-            "browser_click" -> {
-                val elemId = if (call.args.has("element_id")) call.args.optInt("element_id", -1).takeIf { it > 0 } else null
-                val sel = call.args.optString("selector", "").ifBlank { null }
-                val txt = call.args.optString("text", "").ifBlank { null }
-                AgentBrowserEngine.analyzeClickSensitivity(elemId, sel, txt).first
+        // Режим CONFIRM_DESTRUCTIVE (по умолчанию): опасные классы всегда спрашивают,
+        // а внутри обратимых write/browser сохранены прежние исключения.
+        return when (risk) {
+            ToolRisk.READ_ONLY -> false
+            ToolRisk.DESTRUCTIVE, ToolRisk.COMMAND, ToolRisk.MCP, ToolRisk.UNKNOWN -> true
+            ToolRisk.WRITE -> when (call.tool) {
+                "write_file" -> {
+                    // Создание нового файла — сразу; перезапись существующего — с подтверждением!
+                    val pathStr = call.args.optString("path", "")
+                    val resolved = resolveSafeSdcardPath(pathStr)
+                    resolved != null && resolved.exists()
+                }
+                "mkdir" -> false
+                else -> true
             }
-            "write_file" -> {
-                // Создание нового файла — сразу; перезапись существующего — с подтверждением!
-                val pathStr = call.args.optString("path", "")
-                val resolved = resolveSafeSdcardPath(pathStr)
-                resolved != null && resolved.exists()
+            ToolRisk.BROWSER -> when (call.tool) {
+                "browser_click" -> {
+                    val elemId = if (call.args.has("element_id")) call.args.optInt("element_id", -1).takeIf { it > 0 } else null
+                    val sel = call.args.optString("selector", "").ifBlank { null }
+                    val txt = call.args.optString("text", "").ifBlank { null }
+                    AgentBrowserEngine.analyzeClickSensitivity(elemId, sel, txt).first
+                }
+                else -> true
             }
-            "mkdir" -> false
-            else -> true
         }
     }
 
@@ -672,7 +719,7 @@ object AgentTools {
      * Строит данные для интерактивной карточки подтверждения в чате (с полным предпросмотром для разворачивания).
      */
     fun buildApprovalPrompt(call: AgentToolCall): PendingToolApproval {
-        return when (call.tool) {
+        val approval = when (call.tool) {
             "delete_file" -> {
                 val p = call.args.optString("path", "")
                 val rec = call.args.optBoolean("recursive", false)
@@ -730,13 +777,18 @@ object AgentTools {
             "move_file" -> {
                 val src = call.args.optString("source", "")
                 val dst = call.args.optString("destination", "")
+                val destinationExists = resolveSafeSdcardPath(dst)?.exists() == true
                 PendingToolApproval(
                     call = call,
                     title = "Перемещение / переименование",
-                    riskLabel = "📦 Перенос файла",
+                    riskLabel = if (destinationExists) {
+                        "⚠️ Перенос с перезаписью существующего файла"
+                    } else {
+                        "📦 Перенос файла"
+                    },
                     targetDisplay = "$src  →  $dst",
                     detailPreview = "Исходный файл будет перемещён по новому пути",
-                    isHighRisk = false
+                    isHighRisk = destinationExists
                 )
             }
             "mkdir" -> {
@@ -769,7 +821,11 @@ object AgentTools {
                 PendingToolApproval(
                     call = call,
                     title = "Команда Termux",
-                    riskLabel = "💻 Выполнение shell-команды (каталог: $workdir)",
+                    riskLabel = if (isAlwaysConfirm(call)) {
+                        "⛔ Чёрный список Termux: подтверждение каждый раз"
+                    } else {
+                        "💻 Выполнение shell-команды (каталог: $workdir)"
+                    },
                     targetDisplay = cmd,
                     detailPreview = "Команда выполнится в фоновом окружении Termux (RUN_COMMAND)",
                     isHighRisk = true
@@ -819,6 +875,14 @@ object AgentTools {
                     isHighRisk = true
                 )
             }
+            "delegate_task" -> PendingToolApproval(
+                call = call,
+                title = "Делегирование субагенту",
+                riskLabel = "🧩 Отдельный model run с read-only инструментами",
+                targetDisplay = call.args.optString("task").take(180),
+                detailPreview = call.args.optString("context").take(1200),
+                isHighRisk = true
+            )
             else -> PendingToolApproval(
                 call = call,
                 title = "Действие агента: ${call.tool}",
@@ -828,24 +892,63 @@ object AgentTools {
                 isHighRisk = true
             )
         }
+        val risk = ToolRegistry.riskOf(call.tool)
+        val alwaysConfirm = isAlwaysConfirm(call)
+        val folder = approvalFolder(call)
+        val hasGrantableTarget = when (call.tool) {
+            "write_file", "edit_file", "mkdir" ->
+                grantableFile(call.args.optString("path", "")) != null
+            "move_file" ->
+                grantableFile(call.args.optString("source", "")) != null &&
+                    grantableFile(call.args.optString("destination", "")) != null
+            else -> true
+        }
+        val grantEligibleTool = when (risk) {
+            ToolRisk.WRITE -> call.tool in setOf("write_file", "edit_file", "move_file", "mkdir")
+            ToolRisk.BROWSER -> call.tool in setOf("browser_click", "browser_type")
+            else -> false
+        }
+        val canGrant = !alwaysConfirm && !approval.isHighRisk && hasGrantableTarget && grantEligibleTool
+        return approval.copy(
+            risk = risk,
+            canGrantSession = canGrant,
+            canGrantFolder = canGrant && folder != null,
+            folderPath = folder.orEmpty(),
+            alwaysConfirm = alwaysConfirm
+        )
     }
 
     /**
      * Выполняет один инструмент агента и возвращает структурированный результат.
      */
-    suspend fun execute(context: Context, call: AgentToolCall): AgentToolResult {
+    suspend fun execute(
+        context: Context,
+        call: AgentToolCall,
+        chatId: String = "",
+        delegateHandler: (suspend (AgentToolCall) -> AgentToolResult)? = null,
+        /** Null keeps the legacy tool-specific output cap. */
+        outputMaxChars: Int? = null
+    ): AgentToolResult {
+        val maxOutputChars = outputMaxChars ?: MAX_OUTPUT_CHARS
         return try {
             when (call.tool) {
-                "list_dir" -> execListDir(call.args)
-                "read_file" -> execReadFile(context, call.args)
-                "search_files" -> execSearchFiles(call.args)
+                "delegate_task" -> delegateHandler?.invoke(call) ?: AgentToolResult(
+                    tool = "delegate_task",
+                    ok = false,
+                    summary = "Делегирование недоступно без оркестратора",
+                    output = "Запустите delegate_task через LLMViewModel с настройками субагента."
+                )
+                "todo_write" -> execTodoWrite(context, call.args, chatId)
+                "list_dir" -> execListDir(call.args, maxOutputChars)
+                "read_file" -> execReadFile(context, call.args, maxOutputChars)
+                "search_files" -> execSearchFiles(call.args, maxOutputChars)
                 "file_info" -> execFileInfo(call.args)
                 "mkdir" -> execMkdir(call.args)
                 "write_file" -> execWriteFile(context, call.args)
                 "edit_file" -> execEditFile(context, call.args)
                 "move_file" -> execMoveFile(context, call.args)
                 "delete_file" -> execDeleteFile(context, call.args)
-                "run_termux" -> execRunTermux(context, call.args)
+                "run_termux" -> execRunTermux(context, call.args, maxOutputChars)
                 "mcp_call" -> execMcpCall(context, call.args)
                 "browser_search" -> execBrowserSearch(context, call.args)
                 "browser_open" -> execBrowserOpen(context, call.args)
@@ -860,9 +963,13 @@ object AgentTools {
                     tool = call.tool,
                     ok = false,
                     summary = "Неизвестный инструмент '${call.tool}'",
-                    output = "Ошибка: инструмент '${call.tool}' не существует. Доступные: list_dir, read_file, search_files, file_info, mkdir, write_file, edit_file, move_file, delete_file, run_termux, browser_search, browser_open, browser_read, browser_click, browser_type, browser_scroll, browser_back, browser_screenshot, browser_eval_js, mcp_call."
+                    output = "Ошибка: инструмент '${call.tool}' не существует. Доступные: list_dir, read_file, search_files, file_info, delegate_task, mkdir, write_file, edit_file, move_file, delete_file, run_termux, todo_write, browser_search, browser_open, browser_read, browser_click, browser_type, browser_scroll, browser_back, browser_screenshot, browser_eval_js, mcp_call."
                 )
             }
+        } catch (e: CancellationException) {
+            // Timeout/cancellation должны достигать вызывающего контекста, а не
+            // превращаться в обычный tool error и запускать следующий инструмент.
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Ошибка выполнения ${call.tool}: ${e.message}", e)
             AgentToolResult(
@@ -871,6 +978,75 @@ object AgentTools {
                 summary = "Ошибка ${call.tool}: ${e.message}",
                 output = "Ошибка при выполнении ${call.tool}: ${e.message}"
             )
+        }
+    }
+
+    /** Атомарно заменяет todo чата; список сначала полностью валидируется. */
+    private fun execTodoWrite(context: Context, args: JSONObject, chatId: String): AgentToolResult {
+        if (chatId.isBlank()) {
+            return AgentToolResult(
+                tool = "todo_write",
+                ok = false,
+                summary = "todo_write: не задан chatId",
+                output = "Не удалось обновить список задач: контекст чата не задан."
+            )
+        }
+
+        val rawTodosValue = args.opt("todos")
+        val rawTodos = when (rawTodosValue) {
+            is org.json.JSONArray -> rawTodosValue
+            is String -> org.json.JSONArray(rawTodosValue)
+            else -> throw IllegalArgumentException("todo_write требует массив todos")
+        }
+        if (rawTodos.length() > 100) {
+            throw IllegalArgumentException("В списке задач не более 100 элементов")
+        }
+
+        val helper = ChatDatabaseHelper(context)
+        try {
+            val now = System.currentTimeMillis()
+            val seenIds = mutableSetOf<String>()
+            val parsed = mutableListOf<TodoItem>()
+            for (index in 0 until rawTodos.length()) {
+                val item = rawTodos.optJSONObject(index)
+                    ?: throw IllegalArgumentException("Элемент todos[$index] должен быть объектом")
+                val title = item.optString("title", "")
+                    .ifBlank { item.optString("content", "") }
+                    .ifBlank { item.optString("text", "") }
+                    .trim()
+                if (title.isBlank()) {
+                    throw IllegalArgumentException("В todos[$index] пустой title")
+                }
+                if (title.length > 1000) {
+                    throw IllegalArgumentException("Заголовок задачи слишком длинный (максимум 1000 символов)")
+                }
+                val id = item.optString("id", "").trim().ifEmpty { UUID.randomUUID().toString() }
+                if (!seenIds.add(id)) {
+                    throw IllegalArgumentException("ID задачи '$id' указан дважды")
+                }
+                val statusRaw = item.optString("status", TodoStatus.PENDING.wireValue)
+                val status = TodoStatus.fromWire(statusRaw)
+                    ?: throw IllegalArgumentException("Неизвестный status '$statusRaw' в todos[$index]")
+                parsed.add(
+                    TodoItem(
+                        id = id,
+                        title = title,
+                        status = status,
+                        position = index,
+                        updatedAt = now
+                    )
+                )
+            }
+
+            helper.replaceTodos(chatId, parsed)
+            return AgentToolResult(
+                tool = "todo_write",
+                ok = true,
+                summary = "Список задач обновлён (${parsed.size})",
+                output = TodoPrompt.section(parsed)
+            )
+        } finally {
+            helper.close()
         }
     }
 
@@ -967,6 +1143,39 @@ object AgentTools {
         return AgentToolResult("browser_eval_js", res.ok, res.summary, res.output)
     }
 
+    /** Только реальный, не защищённый путь может участвовать в grant. */
+    private fun grantableFile(rawPath: String): File? {
+        val file = resolveSafeSdcardPath(rawPath) ?: return null
+        return if (isProtectedForWrite(file) == null) file else null
+    }
+
+    /** Каноническая родительская папка для folder grant; корень хранилища не выдаём. */
+    private fun approvalFolder(call: AgentToolCall): String? {
+        fun parent(path: String): String? {
+            val file = grantableFile(path) ?: return null
+            val parent = file.parentFile ?: return null
+            val canonical = try {
+                parent.canonicalPath
+            } catch (_: Exception) {
+                return null
+            }
+            val root = storageRootCanonical()
+            if (canonical == root || !canonical.startsWith("$root/")) return null
+            return canonical
+        }
+
+        return when (call.tool) {
+            "move_file" -> {
+                val source = parent(call.args.optString("source", ""))
+                val destination = parent(call.args.optString("destination", ""))
+                if (source != null && source == destination) source else null
+            }
+            "write_file", "edit_file", "mkdir" ->
+                parent(call.args.optString("path", ""))
+            else -> null
+        }
+    }
+
     // =========================================================================
     // Безопасное разрешение путей внутри /storage/emulated/0
     // =========================================================================
@@ -1028,7 +1237,7 @@ object AgentTools {
     // Реализация 10 инструментов
     // =========================================================================
 
-    private fun execListDir(args: JSONObject): AgentToolResult {
+    private fun execListDir(args: JSONObject, maxOutputChars: Int): AgentToolResult {
         val pathArg = args.optString("path", "")
         val recursive = args.optBoolean("recursive", false)
         val maxEntries = args.optInt("max_entries", 100).coerceIn(1, 300)
@@ -1077,12 +1286,12 @@ object AgentTools {
             append("Содержимое ${dir.absolutePath} (элементов: ${lines.size}${if (truncated) ", показаны первые $maxEntries" else ""}):\n")
             if (lines.isEmpty()) append("(папка пуста)")
             else append(lines.joinToString("\n"))
-        }.take(MAX_OUTPUT_CHARS)
+        }.take(maxOutputChars)
 
         return AgentToolResult("list_dir", true, "📂 ${dir.name.ifBlank { "/sdcard" }} (${lines.size} шт.)", body)
     }
 
-    private fun execReadFile(context: Context, args: JSONObject): AgentToolResult {
+    private fun execReadFile(context: Context, args: JSONObject, maxOutputChars: Int): AgentToolResult {
         val pathArg = args.optString("path", "")
         val offset = args.optInt("offset", 1).coerceAtLeast(1)
         val limit = args.optInt("limit", 250).coerceIn(1, 2000)
@@ -1111,15 +1320,15 @@ object AgentTools {
                 if (endIdx < allLines.size) {
                     append("\n[...ещё ${allLines.size - endIdx} строк; вызовите read_file с offset=${endIdx + 1}...]")
                 }
-            }.take(MAX_OUTPUT_CHARS)
+            }.take(maxOutputChars)
         } else {
-            "Файл: ${file.absolutePath} (${parsed.summaryBadge})\n\n${parsed.content}".take(MAX_OUTPUT_CHARS)
+            "Файл: ${file.absolutePath} (${parsed.summaryBadge})\n\n${parsed.content}".take(maxOutputChars)
         }
 
         return AgentToolResult("read_file", true, "📄 Прочитан ${file.name}", output)
     }
 
-    private fun execSearchFiles(args: JSONObject): AgentToolResult {
+    private fun execSearchFiles(args: JSONObject, maxOutputChars: Int): AgentToolResult {
         val pathArg = args.optString("path", "")
         val query = args.optString("query", "").trim()
         val contentSearch = args.optBoolean("content_search", false)
@@ -1179,7 +1388,7 @@ object AgentTools {
             append("Поиск '$query' в ${rootDir.absolutePath} (проверено: $visited, найдено: ${matches.size}):\n")
             if (matches.isEmpty()) append("Совпадений не найдено.")
             else append(matches.joinToString("\n"))
-        }.take(MAX_OUTPUT_CHARS)
+        }.take(maxOutputChars)
 
         return AgentToolResult("search_files", true, "🔍 Найдено: ${matches.size} по «$query»", out)
     }
@@ -1408,7 +1617,7 @@ object AgentTools {
         return AgentToolResult("delete_file", false, "Не удалось удалить", "Не удалось удалить '${target.absolutePath}'.")
     }
 
-    private suspend fun execRunTermux(context: Context, args: JSONObject): AgentToolResult {
+    private suspend fun execRunTermux(context: Context, args: JSONObject, maxOutputChars: Int): AgentToolResult {
         val command = args.optString("command", "").trim()
         if (command.isEmpty()) {
             return AgentToolResult("run_termux", false, "Пустая команда", "Параметр 'command' обязателен для run_termux.")
@@ -1429,6 +1638,8 @@ object AgentTools {
             timeoutSeconds = timeoutSec
         )
 
+        val stdoutMaxChars = if (maxOutputChars > MAX_OUTPUT_CHARS) maxOutputChars else 12_000
+        val stderrMaxChars = if (maxOutputChars > MAX_OUTPUT_CHARS) maxOutputChars else 6_000
         val output = buildString {
             append("Команда Termux: $command\n")
             append("Каталог: $normalizedWorkdir\n")
@@ -1437,17 +1648,17 @@ object AgentTools {
                 append("Ошибка Termux: ${res.errorMessage}\n")
             }
             if (res.stdout.isNotBlank()) {
-                append("\nSTDOUT:\n${res.stdout.take(12_000)}")
-                if (res.stdout.length > 12_000) append("\n[...stdout обрезан...]")
+                append("\nSTDOUT:\n${res.stdout.take(stdoutMaxChars)}")
+                if (res.stdout.length > stdoutMaxChars) append("\n[...stdout обрезан...]")
             }
             if (res.stderr.isNotBlank()) {
-                append("\nSTDERR:\n${res.stderr.take(6_000)}")
-                if (res.stderr.length > 6_000) append("\n[...stderr обрезан...]")
+                append("\nSTDERR:\n${res.stderr.take(stderrMaxChars)}")
+                if (res.stderr.length > stderrMaxChars) append("\n[...stderr обрезан...]")
             }
             if (res.stdout.isBlank() && res.stderr.isBlank() && res.errorMessage.isNullOrBlank()) {
                 append("\n(команда завершилась без вывода)")
             }
-        }.take(MAX_OUTPUT_CHARS)
+        }.take(maxOutputChars)
 
         val shortCmd = command.lineSequence().firstOrNull()?.take(36) ?: "cmd"
         val summary = if (res.success) {

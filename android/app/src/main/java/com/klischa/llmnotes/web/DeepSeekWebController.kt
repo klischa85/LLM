@@ -11,6 +11,9 @@ import android.util.Log
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.klischa.llmnotes.AgentTools
+import com.klischa.llmnotes.agent.AgentExecutionMode
+import com.klischa.llmnotes.agent.ContextBuilder
+import com.klischa.llmnotes.agent.TextToolProtocol
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -738,7 +741,8 @@ class DeepSeekWebController(private val appContext: Context) {
         val enabledTools: Set<String>,
         val maxIterations: Int = 8,
         val maxCalls: Int = 20,
-        val enableSkills: Boolean = false
+        val enableSkills: Boolean = false,
+        val executionMode: AgentExecutionMode = AgentExecutionMode.BUILD
     )
 
     /** Итог одного прогона tool-loop. */
@@ -768,9 +772,17 @@ class DeepSeekWebController(private val appContext: Context) {
         var callsUsed = 0
         var lastAnswer: String? = runCatching { readLastAnswer(web) }.getOrNull()
         var finalText = ""
+        var parseRetryUsed = false
 
-        val firstMessage = if (systemPrefix.isBlank()) userPrompt
-                           else systemPrefix.trimEnd() + "\n\n" + userPrompt
+        val firstMessage = if (policy.executionMode == AgentExecutionMode.PLAN) {
+            // Do not forward a BUILD agent/skill prefix into a PLAN request.
+            "РЕЖИМ ПЛАНА: не вызывай инструменты и не выполняй действия. " +
+                "Дай пошаговый план с рисками и ожидаемыми результатами.\n\n" + userPrompt
+        } else if (systemPrefix.isBlank()) {
+            userPrompt
+        } else {
+            systemPrefix.trimEnd() + "\n\n" + userPrompt
+        }
 
         val firstReport = sendMessageChecked(web, firstMessage)
         if (!firstReport.ok) {
@@ -801,8 +813,32 @@ class DeepSeekWebController(private val appContext: Context) {
             }
             lastAnswer = answer
 
-            val extraction = AgentTools.extractToolCallsDetailed(answer)
-            val allowed = extraction.calls.filter { it.tool in policy.enabledTools }
+            // PLAN is a hard policy boundary for the separate WebView loop too:
+            // never parse, retry, or execute a tool call in this mode.
+            if (policy.executionMode == AgentExecutionMode.PLAN) {
+                val planText = AgentTools.stripToolCallBlocks(answer).trim().ifEmpty { answer.trim() }
+                return ToolLoopOutcome(planText, iteration, callsUsed)
+            }
+
+            // Строгий текстовый протокол (Этап 2): один ретрай при ошибке парсинга.
+            val parsed = TextToolProtocol.parse(answer, allowedTools = policy.enabledTools)
+            if (parsed is TextToolProtocol.TextToolParseResult.Malformed && !parseRetryUsed) {
+                parseRetryUsed = true
+                onStatus("Агент исправляет формат команды...")
+                val retryReport = sendMessageChecked(web, TextToolProtocol.retryPrompt(parsed.reason))
+                if (!retryReport.ok) {
+                    return ToolLoopOutcome(
+                        finalText = finalText,
+                        iterations = iteration,
+                        calls = callsUsed,
+                        failed = true,
+                        failReason = retryReport.reason
+                    )
+                }
+                continue
+            }
+            val allowed = (parsed as? TextToolProtocol.TextToolParseResult.Success)
+                ?.calls?.filter { it.tool in policy.enabledTools }.orEmpty()
 
             if (allowed.isEmpty()) {
                 // нет вызовов — это финальный ответ
@@ -832,7 +868,12 @@ class DeepSeekWebController(private val appContext: Context) {
                 val res = runCatching { AgentTools.execute(appContext, call) }.getOrNull()
                 val ok = res?.ok == true
                 observations.append("<tool_result tool=\"${call.tool}\" status=\"").append(if (ok) "ok" else "error").append("\">\n")
-                observations.append((res?.output ?: "Ошибка выполнения инструмента").take(MAX_OBSERVATION_CHARS))
+                observations.append(
+                    ContextBuilder.truncateText(
+                        res?.output ?: "Ошибка выполнения инструмента",
+                        MAX_OBSERVATION_CHARS
+                    )
+                )
                 observations.append("\n</tool_result>\n")
             }
 

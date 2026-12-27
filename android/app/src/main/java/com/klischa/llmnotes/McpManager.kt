@@ -67,12 +67,16 @@ object McpManager {
     fun isReadOnly(serverId: String, toolName: String): Boolean =
         cachedTools.firstOrNull { it.server.id == serverId && it.name == toolName }?.readOnly == true
 
-    fun promptForTools(tools: List<McpTool>): String {
+    fun promptForTools(tools: List<McpTool>, readOnlyOnly: Boolean = false): String {
         if (tools.isEmpty()) return ""
         return buildString {
             append("\n\n[MCP TOOLS — Model Context Protocol]\n")
             append("Вызов MCP-инструмента: <tool_call>{\"tool\":\"mcp_call\",\"args\":{\"server_id\":\"ID\",\"tool\":\"TOOL_NAME\",\"arguments\":{...}}}</tool_call>.\n")
-            append("Подключённые инструменты (read-only пометка сервера не отменяет подтверждений в приложении):\n")
+            if (readOnlyOnly) {
+                append("Разрешены только инструменты с read_only=true; другие MCP-вызовы будут отклонены:\n")
+            } else {
+                append("Подключённые инструменты (read-only пометка сервера не отменяет подтверждений в приложении):\n")
+            }
             tools.forEach { t ->
                 append("- server_id=${t.server.id}; server=${t.server.name}; tool=${t.name}; read_only=${t.readOnly}; description=${t.description.take(400)}; schema=${t.inputSchema.toString().take(900)}\n")
             }

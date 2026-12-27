@@ -1,5 +1,6 @@
 package com.klischa.llmnotes
 
+import android.app.ActivityManager
 import android.app.Application
 import android.content.ContentResolver
 import android.content.Context
@@ -9,15 +10,39 @@ import android.provider.OpenableColumns
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.klischa.llmnotes.agent.AgentCompactionCheckpointStore
+import com.klischa.llmnotes.agent.AgentEngine
+import com.klischa.llmnotes.agent.AgentEngineConfig
+import com.klischa.llmnotes.agent.AgentStepLimit
+import com.klischa.llmnotes.agent.AgentEventSink
+import com.klischa.llmnotes.agent.AgentExecutionMode
+import com.klischa.llmnotes.agent.AgentSession
+import com.klischa.llmnotes.agent.AgentStopReason
+import com.klischa.llmnotes.agent.AgentToolBatchResult
+import com.klischa.llmnotes.agent.AgentToolExecutor
+import com.klischa.llmnotes.agent.Compactor
+import com.klischa.llmnotes.agent.OpenCodeLimits
+import com.klischa.llmnotes.agent.SubagentRunner
 import com.klischa.llmnotes.api.ApiChatMessage
 import com.klischa.llmnotes.api.LLMProviderType
 import com.klischa.llmnotes.api.OpenCodeClient
+import com.klischa.llmnotes.api.migrateProviderSelection
+import com.klischa.llmnotes.api.providerChoices
 import com.klischa.llmnotes.browser.AgentBrowserEngine
+import com.klischa.llmnotes.data.TodoItem
+import com.klischa.llmnotes.llm.ModelClient
+import com.klischa.llmnotes.llm.ModelClientFactory
+import com.klischa.llmnotes.llm.ModelReadiness
+import com.klischa.llmnotes.llm.LLMFlags
+import com.klischa.llmnotes.llm.LocalModelInfo
+import com.klischa.llmnotes.llm.formatLocalBytes
 import com.klischa.llmnotes.browser.BrowserSearchEngine
+import com.klischa.llmnotes.security.PermissionGate
 import com.klischa.llmnotes.security.SecureKeyStore
 import com.klischa.llmnotes.ui.buildDeepSeekSystemPrefix
 import com.klischa.llmnotes.web.DeepSeekWebBridge
 import com.klischa.llmnotes.web.DeepSeekWebController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,6 +52,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
@@ -98,6 +124,8 @@ data class UiState(
     val currentChatId: String = "",
     val chatSessions: List<com.klischa.llmnotes.data.ChatSession> = emptyList(),
     val providerType: LLMProviderType = LLMProviderType.OPENROUTER,
+    /** False means that no cloud provider has been selected; providerType is only a placeholder. */
+    val providerSelected: Boolean = false,
     // Только замаскированные отпечатки сохранённых ключей (открытые ключи НИКОГДА не хранятся в UiState)
     val savedKeyMasks: Map<LLMProviderType, String> = emptyMap(),
     val customBaseUrl: String = "",
@@ -116,18 +144,24 @@ data class UiState(
     val skillStatusMessage: String = "",
     // Очередь дополнений во время генерации ответа (не перебивает текущий ответ)
     val queuedFollowUps: List<QueuedFollowUp> = emptyList(),
+    /** Persistent todo snapshot for the currently selected chat. */
+    val todos: List<TodoItem> = emptyList(),
+    val isTodoSheetVisible: Boolean = false,
     val systemPrompt: String = SystemPromptPreset.UNIVERSAL.prompt,
     val isSystemPromptExpanded: Boolean = false,
-    val statusMessage: String = "Выберите модель GGUF в памяти смартфона",
+    val statusMessage: String = "Выберите облачный провайдер",
     val tokensPerSecond: Float = 0.0f,
     val totalTokensGenerated: Int = 0,
     val generationTimeSeconds: Float = 0.0f,
     val allocatedRamMb: Long = 0,
+    /** Metadata returned by the native preflight/loader for the active local model. */
+    val localModelInfo: LocalModelInfo? = null,
+    val localModelErrorCode: String = "",
     val threadCount: Int = 2, // Оптимум 2 ядра Cortex-A76 для Helio G99
     val temperature: Float = 0.6f,
     val topP: Float = 0.9f,
-    // Режим агента: PLAN формирует только план и никогда не запускает инструменты; DIRECT выполняет действия.
-    val planOnlyMode: Boolean = false,
+    // Formal execution mode: PLAN never executes tools; BUILD uses the normal tool policy.
+    val executionMode: AgentExecutionMode = AgentExecutionMode.BUILD,
     // Режим агента (работа с файлами устройства, встроенным браузером и Termux RUN_COMMAND)
     val agentModeEnabled: Boolean = true,
     val agentConfirmationMode: AgentConfirmationMode = AgentConfirmationMode.CONFIRM_DESTRUCTIVE,
@@ -149,7 +183,11 @@ data class UiState(
     val activeToolStatus: String? = null
 ) {
     val currentKeyMask: String
-        get() = savedKeyMasks[providerType].orEmpty()
+        get() = if (providerSelected && providerType != LLMProviderType.LOCAL_GGUF) {
+            savedKeyMasks[providerType].orEmpty()
+        } else {
+            ""
+        }
 
     val hasCurrentApiKey: Boolean
         get() = currentKeyMask.isNotEmpty()
@@ -158,12 +196,14 @@ data class UiState(
         get() = skills.count { it.enabled }
 
     val isReadyToChat: Boolean
-        get() = when (providerType) {
-            LLMProviderType.LOCAL_GGUF -> isModelLoaded
-            // Веб-провайдеру API-ключ не нужен: готовность определяет сессия на сайте
-            LLMProviderType.DEEPSEEK_WEB -> true
-            LLMProviderType.CUSTOM_OPENAI -> customBaseUrl.isNotBlank()
-            else -> hasCurrentApiKey
+        get() {
+            if (!providerSelected || providerType == LLMProviderType.LOCAL_GGUF) return false
+            return when (providerType) {
+                // Веб-провайдеру API-ключ не нужен: готовность определяет сессия на сайте
+                LLMProviderType.DEEPSEEK_WEB -> true
+                LLMProviderType.CUSTOM_OPENAI -> customBaseUrl.isNotBlank()
+                else -> hasCurrentApiKey
+            }
         }
 }
 
@@ -173,6 +213,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
     private val dbHelper = com.klischa.llmnotes.data.ChatDatabaseHelper(application)
+    private val compactionCheckpointStore = AgentCompactionCheckpointStore(application)
+    private val permissionGate = PermissionGate()
     private var openPfd: ParcelFileDescriptor? = null
 
     @Volatile
@@ -182,21 +224,31 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     private var isLocalCancelled: Boolean = false
 
     @Volatile
-    private var pendingApprovalDeferred: CompletableDeferred<Boolean>? = null
+    private var pendingApprovalDeferred: CompletableDeferred<ToolApprovalDecision>? = null
 
     private val generationEpoch = AtomicLong(0L)
     private var generationJob: Job? = null
 
     companion object {
         private const val TAG = "LLMViewModel"
-        private const val MAX_AGENT_STEPS = 20
+        private const val AGENT_TOOL_TIMEOUT_MS = 30_000L
+        private const val MAX_CONSECUTIVE_IDENTICAL_CALLS = 3
         private const val MAX_CONSECUTIVE_RECOVERIES = 2
+        private const val TOOL_OUTPUT_RETENTION_MS = 7L * 24L * 60L * 60L * 1_000L
         private const val PREFS_NAME = "llm_app_prefs"
         private const val PREF_LAST_MODEL_PATH = "last_model_path"
         private const val PREF_LAST_MODEL_URI = "last_model_uri"
         private const val PREF_LAST_MODEL_NAME = "last_model_name"
         private const val PREF_AUTO_LOAD_ENABLED = "auto_load_enabled"
         private const val PREF_PROVIDER_TYPE = "provider_type"
+        private const val PREF_LAST_CLOUD_PROVIDER = "last_cloud_provider_type"
+        private const val PREF_LEGACY_PROVIDER_TYPE = "legacy_provider_type"
+        private const val PREF_PROVIDER_MIGRATION_COMPLETED = "provider_migration_completed"
+        private const val PREF_PROVIDER_PICKER_REQUESTED = "provider_picker_requested"
+        // Local sampling fields are retained for compatibility but are never
+        // copied into cloud request parameters in stage C.
+        private const val CLOUD_TEMPERATURE = 0.6f
+        private const val CLOUD_TOP_P = 0.9f
         private const val PREF_DEEPSEEK_MODEL = "deepseek_model"
         private const val PREF_OPENCODE_MODEL_GO = "opencode_model_go"
         private const val PREF_OPENCODE_MODEL_ZEN = "opencode_model_zen"
@@ -204,8 +256,10 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         private const val PREF_GROQ_MODEL = "groq_model"
         private const val PREF_CUSTOM_BASE_URL = "custom_openai_base_url"
         private const val PREF_THINKING_ENABLED = "thinking_enabled"
-        private const val PREF_PLAN_ONLY_MODE = "plan_only_mode"
+        private const val PREF_PLAN_ONLY_MODE = "plan_only_mode" // legacy preference
+        private const val PREF_EXECUTION_MODE = "execution_mode"
         private const val PREF_AGENT_MODE_ENABLED = "agent_mode_enabled"
+        private const val PREF_LOCAL_AGENT_MODE_ENABLED = "local_agent_mode_enabled"
         private const val PREF_AGENT_CONFIRM_MODE = "agent_confirm_mode"
         private const val PREF_BROWSER_SEARCH_ENGINE = "browser_search_engine"
         private const val PREF_BROWSER_INCOGNITO = "browser_incognito"
@@ -215,6 +269,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveLastModelInfo(directPath: String?, uriStr: String?, displayName: String) {
+        if (!LLMFlags.LOCAL_GGUF_ENABLED) return
         val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().apply {
             if (directPath != null) {
@@ -230,20 +285,83 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun tryAutoLoadLastModel() {
-        // Локальные GGUF-модели отключены; приложение использует удалённых провайдеров.
-        return
+        // Stage C: retain old GGUF preferences but never restore or open a local model.
+        if (!LLMFlags.LOCAL_GGUF_ENABLED) return
+        // Автозагрузка только для локального провайдера и только если пользователь
+        // не отключил её ранее (например, кнопкой «Выгрузить модель»).
+        if (_uiState.value.providerType != LLMProviderType.LOCAL_GGUF) return
+        if (_uiState.value.isModelLoaded || _uiState.value.isLoadingModel) return
+
+        val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(PREF_AUTO_LOAD_ENABLED, true)) return
+
+        val lastPath = prefs.getString(PREF_LAST_MODEL_PATH, null)
+        val lastUriStr = prefs.getString(PREF_LAST_MODEL_URI, null)
+        val lastName = prefs.getString(PREF_LAST_MODEL_NAME, "модели") ?: "модели"
+
+        // Приоритет 1: сохранённый прямой путь к файлу.
+        if (!lastPath.isNullOrBlank()) {
+            val file = File(lastPath)
+            if (file.exists() && file.canRead() && file.length() > 0) {
+                Log.i(TAG, "Автозагрузка сохранённой GGUF-модели: $lastName")
+                _uiState.update {
+                    it.copy(
+                        isLoadingModel = true,
+                        statusMessage = "Автозагрузка модели ($lastName)..."
+                    )
+                }
+                loadModel(lastPath)
+                return
+            }
+        }
+
+        // Приоритет 2: сохранённый URI SAF.
+        if (!lastUriStr.isNullOrBlank()) {
+            try {
+                val uri = Uri.parse(lastUriStr)
+                Log.i(TAG, "Автозагрузка сохранённой GGUF-модели по URI: $lastName")
+                _uiState.update {
+                    it.copy(
+                        isLoadingModel = true,
+                        statusMessage = "Автозагрузка модели ($lastName)..."
+                    )
+                }
+                loadModelUri(uri)
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "Не удалось выполнить автозагрузку по URI: ${e.message}")
+            }
+        }
+
+        // Приоритет 3: ранее кэшированная модель во внутренней папке models.
+        val modelsDir = File(getApplication<Application>().filesDir, "models")
+        val cachedFile = modelsDir.listFiles()?.firstOrNull {
+            it.extension.lowercase() == "gguf" && it.length() > 0
+        }
+        if (cachedFile != null) {
+            Log.i(TAG, "Автозагрузка кэшированной GGUF-модели: ${cachedFile.name}")
+            _uiState.update {
+                it.copy(
+                    isLoadingModel = true,
+                    statusMessage = "Автозагрузка модели (${cachedFile.name})..."
+                )
+            }
+            loadModel(cachedFile.absolutePath)
+        }
     }
 
     init {
         loadChatSessions()
         initProviderSettings()
+        cleanupRetainedToolOutputs(File(getApplication<Application>().filesDir, "tool-output"))
     }
 
     private fun buildIdleStatus(state: UiState): String {
+        if (!state.providerSelected || state.providerType == LLMProviderType.LOCAL_GGUF) {
+            return "Выберите облачный провайдер"
+        }
         return when (state.providerType) {
-            LLMProviderType.LOCAL_GGUF ->
-                if (state.isModelLoaded) "Модель готова: ${state.modelPath}"
-                else "Выберите модель GGUF в памяти смартфона"
+            LLMProviderType.LOCAL_GGUF -> "Выберите облачный провайдер"
             LLMProviderType.CUSTOM_OPENAI ->
                 if (state.customBaseUrl.isNotBlank()) {
                     "Свой API готов (${state.openCodeSelectedModel.ifBlank { "укажите модель" }})"
@@ -271,6 +389,21 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun agentModePreferenceKey(provider: LLMProviderType): String =
+        if (provider == LLMProviderType.LOCAL_GGUF) {
+            PREF_LOCAL_AGENT_MODE_ENABLED
+        } else {
+            PREF_AGENT_MODE_ENABLED
+        }
+
+    private fun agentModeForProvider(
+        prefs: android.content.SharedPreferences,
+        provider: LLMProviderType
+    ): Boolean = prefs.getBoolean(
+        agentModePreferenceKey(provider),
+        provider != LLMProviderType.LOCAL_GGUF
+    )
+
     private fun getSavedModelForProvider(prefs: android.content.SharedPreferences, provider: LLMProviderType): String {
         if (provider == LLMProviderType.LOCAL_GGUF) return ""
         val key = modelPrefKeyFor(provider)
@@ -285,22 +418,56 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val keyMasks = SecureKeyStore.getAllKeyMasks(app)
 
         val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val providerStr = prefs.getString(PREF_PROVIDER_TYPE, LLMProviderType.OPENROUTER.name)
-        val provider = try {
-            LLMProviderType.valueOf(providerStr ?: "")
-                .takeUnless { it == LLMProviderType.LOCAL_GGUF }
-                ?: LLMProviderType.OPENROUTER
-        } catch (_: Exception) {
-            LLMProviderType.OPENROUTER
-        }
+        val providerStr = prefs.getString(PREF_PROVIDER_TYPE, null)
+        val isLegacyLocalProvider = providerStr?.trim()?.equals(
+            LLMProviderType.LOCAL_GGUF.name,
+            ignoreCase = true
+        ) == true
         val customBaseUrl = prefs.getString(PREF_CUSTOM_BASE_URL, "") ?: ""
         val thinkingEnabled = prefs.getBoolean(PREF_THINKING_ENABLED, true)
-        val planOnlyMode = prefs.getBoolean(PREF_PLAN_ONLY_MODE, false)
-        val selectedModel = getSavedModelForProvider(prefs, provider)
-        val models = OpenCodeClient.getDefaultModels(provider)
-        val loadedSkills = SkillManager.loadSkills(app)
 
-        val agentEnabled = prefs.getBoolean(PREF_AGENT_MODE_ENABLED, true)
+        // A configured provider is not contacted during migration. A saved key,
+        // a custom Base URL, or an existing DeepSeek Web session is sufficient
+        // evidence that the user previously configured that cloud provider.
+        val configuredCloudProviders = providerChoices().filter { candidate ->
+            when (candidate) {
+                LLMProviderType.CUSTOM_OPENAI -> customBaseUrl.isNotBlank()
+                LLMProviderType.DEEPSEEK_WEB -> runCatching {
+                    DeepSeekWebController(app).isLoggedIn()
+                }.getOrDefault(false)
+                else -> keyMasks[candidate].orEmpty().isNotEmpty()
+            }
+        }
+        val provider = migrateProviderSelection(
+            saved = providerStr,
+            lastCloudProvider = prefs.getString(PREF_LAST_CLOUD_PROVIDER, null),
+            configuredCloudProviders = configuredCloudProviders
+        )
+        val providerSelected = provider != null
+        val placeholderProvider = provider ?: LLMProviderType.OPENROUTER
+        val selectedModel = provider?.let { getSavedModelForProvider(prefs, it) }.orEmpty()
+        val models = provider?.let { OpenCodeClient.getDefaultModels(it) }.orEmpty()
+        val loadedSkills = SkillManager.loadSkills(app)
+        val agentEnabled = provider?.let { agentModeForProvider(prefs, it) }
+            ?: prefs.getBoolean(PREF_AGENT_MODE_ENABLED, true)
+
+        // New installations use the formal enum preference. Keep the old boolean
+        // as a migration fallback so existing PLAN users do not lose their mode.
+        val savedExecutionMode = prefs.getString(PREF_EXECUTION_MODE, null)
+        val executionMode = if (savedExecutionMode.isNullOrBlank()) {
+            if (prefs.getBoolean(PREF_PLAN_ONLY_MODE, false)) {
+                AgentExecutionMode.PLAN
+            } else {
+                AgentExecutionMode.BUILD
+            }
+        } else {
+            try {
+                AgentExecutionMode.valueOf(savedExecutionMode.orEmpty())
+            } catch (_: Exception) {
+                // Fail closed if a preference is corrupt; never enable tools by accident.
+                AgentExecutionMode.PLAN
+            }
+        }
         val confirmStr = prefs.getString(PREF_AGENT_CONFIRM_MODE, AgentConfirmationMode.CONFIRM_DESTRUCTIVE.name)
         val confirmMode = try {
             AgentConfirmationMode.valueOf(confirmStr ?: "")
@@ -319,18 +486,48 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             ?.takeIf { it.isNotEmpty() }
             ?: DeepSeekWebController.DEFAULT_SAFE_TOOLS
         AgentBrowserEngine.initSettings(browserEngine, browserIncognito)
-
         val termuxStatus = TermuxBridge.checkStatus(app)
+
+        val migrationCompleted = prefs.getBoolean(PREF_PROVIDER_MIGRATION_COMPLETED, false)
+        // Preserve the old value for diagnostics/rollback, while the active
+        // preference no longer contains LOCAL_GGUF. No GGUF path, URI, or
+        // local parameter is removed by this migration.
+        val editor = prefs.edit()
+        if (isLegacyLocalProvider) {
+            editor.putString(PREF_LEGACY_PROVIDER_TYPE, providerStr)
+        }
+        if (provider != null) {
+            editor.putString(PREF_PROVIDER_TYPE, provider.name)
+            editor.putString(PREF_LAST_CLOUD_PROVIDER, provider.name)
+        } else {
+            editor.putString(PREF_PROVIDER_TYPE, "")
+        }
+        editor.putBoolean(PREF_PROVIDER_MIGRATION_COMPLETED, true)
+        editor.apply()
+
+        val pickerRequested = prefs.getBoolean(PREF_PROVIDER_PICKER_REQUESTED, false)
+        val shouldOpenPicker = !providerSelected &&
+            (pickerRequested || !migrationCompleted || isLegacyLocalProvider)
+        if (providerSelected && pickerRequested) {
+            prefs.edit().remove(PREF_PROVIDER_PICKER_REQUESTED).apply()
+        }
 
         _uiState.update { current ->
             val updated = current.copy(
-                providerType = provider,
+                providerType = placeholderProvider,
+                providerSelected = providerSelected,
                 savedKeyMasks = keyMasks,
                 customBaseUrl = customBaseUrl,
                 openCodeSelectedModel = selectedModel,
                 openCodeAvailableModels = models,
+                isProviderDialogVisible = shouldOpenPicker,
+                isModelLoaded = false,
+                isLoadingModel = false,
+                modelPath = "",
+                localModelInfo = null,
+                localModelErrorCode = "",
                 thinkingEnabled = thinkingEnabled,
-                planOnlyMode = planOnlyMode,
+                executionMode = executionMode,
                 skills = loadedSkills,
                 agentModeEnabled = agentEnabled,
                 agentConfirmationMode = confirmMode,
@@ -556,17 +753,23 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         setThinkingEnabled(!_uiState.value.thinkingEnabled)
     }
 
-    fun setPlanOnlyMode(enabled: Boolean) {
+    fun setExecutionMode(mode: AgentExecutionMode) {
         getApplication<Application>()
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(PREF_PLAN_ONLY_MODE, enabled)
+            .putString(PREF_EXECUTION_MODE, mode.name)
+            .remove(PREF_PLAN_ONLY_MODE)
             .apply()
-        _uiState.update { it.copy(planOnlyMode = enabled) }
+        _uiState.update { it.copy(executionMode = mode) }
     }
 
-    fun togglePlanOnlyMode() {
-        setPlanOnlyMode(!_uiState.value.planOnlyMode)
+    fun toggleExecutionMode() {
+        val nextMode = if (_uiState.value.executionMode == AgentExecutionMode.PLAN) {
+            AgentExecutionMode.BUILD
+        } else {
+            AgentExecutionMode.PLAN
+        }
+        setExecutionMode(nextMode)
     }
 
     // ==================== Скиллы (Skills / SKILL.md) ====================
@@ -825,7 +1028,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAgentModeEnabled(enabled: Boolean) {
         val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putBoolean(PREF_AGENT_MODE_ENABLED, enabled).apply()
+        val preferenceKey = agentModePreferenceKey(_uiState.value.providerType)
+        prefs.edit().putBoolean(preferenceKey, enabled).apply()
         _uiState.update {
             it.copy(
                 agentModeEnabled = enabled,
@@ -858,17 +1062,26 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun approveToolCall() {
-        val d = pendingApprovalDeferred
-        pendingApprovalDeferred = null
-        _uiState.update { it.copy(pendingToolApproval = null) }
-        d?.complete(true)
+        completeToolApproval(ToolApprovalDecision.APPROVE_ONCE)
+    }
+
+    fun approveToolCallForSession() {
+        completeToolApproval(ToolApprovalDecision.APPROVE_SESSION)
+    }
+
+    fun approveToolCallForFolder() {
+        completeToolApproval(ToolApprovalDecision.APPROVE_FOLDER)
     }
 
     fun denyToolCall() {
-        val d = pendingApprovalDeferred
+        completeToolApproval(ToolApprovalDecision.DENY)
+    }
+
+    private fun completeToolApproval(decision: ToolApprovalDecision) {
+        val deferred = pendingApprovalDeferred ?: return
         pendingApprovalDeferred = null
         _uiState.update { it.copy(pendingToolApproval = null) }
-        d?.complete(false)
+        deferred.complete(decision)
     }
 
     fun testTermuxConnection() {
@@ -898,8 +1111,22 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setProviderType(type: LLMProviderType) {
+        if (type == LLMProviderType.LOCAL_GGUF) {
+            _uiState.update {
+                it.copy(
+                    statusMessage = "Выберите облачный провайдер",
+                    isProviderDialogVisible = true
+                )
+            }
+            return
+        }
         val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putString(PREF_PROVIDER_TYPE, type.name).apply()
+        prefs.edit()
+            .putString(PREF_PROVIDER_TYPE, type.name)
+            .putString(PREF_LAST_CLOUD_PROVIDER, type.name)
+            .putBoolean(PREF_PROVIDER_MIGRATION_COMPLETED, true)
+            .remove(PREF_PROVIDER_PICKER_REQUESTED)
+            .apply()
 
         val selectedModel = getSavedModelForProvider(prefs, type)
         val defaultModels = OpenCodeClient.getDefaultModels(type)
@@ -907,15 +1134,19 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { current ->
             val updated = current.copy(
                 providerType = type,
+                providerSelected = true,
                 openCodeSelectedModel = selectedModel,
-                openCodeAvailableModels = defaultModels
+                openCodeAvailableModels = defaultModels,
+                agentModeEnabled = agentModeForProvider(prefs, type),
+                isModelLoaded = false,
+                isLoadingModel = false
             )
             updated.copy(statusMessage = buildIdleStatus(updated))
         }
 
-        if (type == LLMProviderType.LOCAL_GGUF) {
-            tryAutoLoadLastModel()
-        } else if (_uiState.value.hasCurrentApiKey || (type == LLMProviderType.CUSTOM_OPENAI && _uiState.value.customBaseUrl.isNotBlank())) {
+        if (_uiState.value.hasCurrentApiKey ||
+            (type == LLMProviderType.CUSTOM_OPENAI && _uiState.value.customBaseUrl.isNotBlank())
+        ) {
             fetchRemoteModels()
         }
     }
@@ -925,6 +1156,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun saveProviderApiKey(rawKey: String, provider: LLMProviderType = _uiState.value.providerType) {
         if (provider == LLMProviderType.LOCAL_GGUF) return
+        if (!_uiState.value.providerSelected && provider == _uiState.value.providerType) return
         val cleanKey = rawKey.trim()
         val app = getApplication<Application>()
         if (cleanKey.isEmpty()) {
@@ -973,6 +1205,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setOpenCodeSelectedModel(model: String) {
+        if (!_uiState.value.providerSelected || _uiState.value.providerType == LLMProviderType.LOCAL_GGUF) return
         val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val key = modelPrefKeyFor(_uiState.value.providerType)
         if (key.isNotEmpty()) {
@@ -989,7 +1222,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     fun fetchRemoteModels() {
         val state = _uiState.value
         val provider = state.providerType
-        if (provider == LLMProviderType.LOCAL_GGUF) return
+        if (!state.providerSelected || provider == LLMProviderType.LOCAL_GGUF) return
         if (provider.requiresApiKey && !state.hasCurrentApiKey) return
         if (provider == LLMProviderType.CUSTOM_OPENAI && state.customBaseUrl.isBlank()) return
 
@@ -1011,6 +1244,15 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(isProviderDialogVisible = visible) }
     }
 
+    fun setTodoSheetVisible(visible: Boolean) {
+        val chatId = _uiState.value.currentChatId
+        val todos = if (visible && chatId.isNotBlank()) dbHelper.getTodos(chatId) else _uiState.value.todos
+        _uiState.update { it.copy(todos = todos, isTodoSheetVisible = visible) }
+    }
+
+    private fun todoSnapshot(chatId: String): List<TodoItem> =
+        if (chatId.isBlank()) emptyList() else dbHelper.getTodos(chatId)
+
     private fun loadChatSessions() {
         val sessions = dbHelper.getAllSessions()
         if (sessions.isEmpty()) {
@@ -1020,7 +1262,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     currentChatId = newId,
                     chatSessions = listOf(newSession),
-                    messages = emptyList()
+                    messages = emptyList(),
+                    todos = emptyList()
                 )
             }
         } else {
@@ -1030,7 +1273,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     currentChatId = current.id,
                     chatSessions = sessions,
-                    messages = msgs
+                    messages = msgs,
+                    todos = todoSnapshot(current.id)
                 )
             }
         }
@@ -1048,6 +1292,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 currentChatId = newId,
                 chatSessions = updatedList,
                 messages = emptyList(),
+                todos = emptyList(),
                 queuedFollowUps = emptyList(),
                 statusMessage = if (it.isReadyToChat) "Новый диалог создан" else buildIdleStatus(it)
             )
@@ -1064,6 +1309,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 currentChatId = chatId,
                 messages = msgs,
+                todos = todoSnapshot(chatId),
                 queuedFollowUps = emptyList(),
                 statusMessage = if (it.isReadyToChat) "Диалог загружен" else buildIdleStatus(it)
             )
@@ -1076,6 +1322,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             stopGeneration()
         }
         dbHelper.deleteSession(chatId)
+        compactionCheckpointStore.clear(chatId)
+        permissionGate.clearChat(chatId)
         val sessions = dbHelper.getAllSessions()
         if (sessions.isEmpty()) {
             createNewChat()
@@ -1087,6 +1335,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                     currentChatId = nextSession.id,
                     chatSessions = sessions,
                     messages = msgs,
+                    todos = todoSnapshot(nextSession.id),
                     queuedFollowUps = if (wasActive) emptyList() else it.queuedFollowUps
                 )
             }
@@ -1100,14 +1349,12 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         generationJob = null
         isRemoteCancelled = true
         isLocalCancelled = true
-        pendingApprovalDeferred?.complete(false)
+        pendingApprovalDeferred?.complete(ToolApprovalDecision.DENY)
         pendingApprovalDeferred = null
+        permissionGate.clear()
         TermuxBridge.cancelAllPending()
-        LlamaBridge.nativeStop()
         openPfd?.close()
         openPfd = null
-        LlamaBridge.isModelLoaded = false
-        LlamaBridge.nativeUnload()
     }
 
     fun attachFile(name: String, sizeBytes: Long, content: String, path: String? = null) {
@@ -1183,11 +1430,70 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(temperature = temp) }
     }
 
+    private data class NativeLoadOutcome(
+        val info: LocalModelInfo?,
+        val error: String
+    )
+
+    private fun availableRamBytes(): Long = try {
+        val manager = getApplication<Application>()
+            .getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memoryInfo = ActivityManager.MemoryInfo()
+        manager.getMemoryInfo(memoryInfo)
+        memoryInfo.availMem.coerceAtLeast(0L)
+    } catch (e: Exception) {
+        Log.w(TAG, "Не удалось получить available RAM: ${e.message}")
+        0L
+    }
+
+    private fun loadNativeModel(path: String): NativeLoadOutcome {
+        if (!LLMFlags.LOCAL_GGUF_ENABLED) {
+            return NativeLoadOutcome(null, "Local model loading is disabled")
+        }
+        return try {
+            val json: String = error("Local model loading is disabled in stage C")
+            val info = LocalModelInfo.parse(json)
+            if (info != null) {
+                val loaded = info.ok && info.modelLoaded && info.nativeResources == 2 &&
+                    info.contextSize > 0
+                val error = if (loaded) {
+                    ""
+                } else {
+                    info.errorMessage.ifBlank { "Нативный загрузчик вернул некорректный результат" }
+                }
+                return NativeLoadOutcome(info, error)
+            }
+            // The compatibility native API returns plain text. Treat an empty or
+            // malformed structured response as an error rather than assuming success.
+            NativeLoadOutcome(null, json.ifBlank { "Нативный загрузчик вернул пустой ответ" })
+        } catch (e: LinkageError) {
+            val message = "Нативная GGUF-библиотека недоступна: ${e.message ?: e.javaClass.simpleName}"
+            Log.e(TAG, message, e)
+            NativeLoadOutcome(null, message)
+        } catch (e: Exception) {
+            val message = "Ошибка нативной загрузки GGUF: ${e.message ?: e.javaClass.simpleName}"
+            Log.e(TAG, message, e)
+            NativeLoadOutcome(null, message)
+        }
+    }
+
+    private fun localReadyMessage(displayName: String, info: LocalModelInfo): String {
+        val moe = if (info.isQwen2Moe) {
+            " • experts=${info.expertCount} • top-k=${info.topK}"
+        } else ""
+        return "Модель готова: $displayName • ${info.architecture} • context=${info.contextSize}" +
+            moe + " • estimate=${formatLocalBytes(info.memoryEstimateBytes)}"
+    }
+
     /**
      * Загрузка модели из URI Android Storage Access Framework (SAF).
      * Приоритет отдается прямому чтению без копирования.
      */
     fun loadModelUri(uri: Uri) {
+        if (!LLMFlags.LOCAL_GGUF_ENABLED) {
+            _uiState.update { it.copy(statusMessage = "Выберите облачный провайдер") }
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val contentResolver = getApplication<Application>().contentResolver
             val (displayName, fileSize) = queryUriMetadata(contentResolver, uri)
@@ -1238,14 +1544,10 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(statusMessage = "Загрузка модели в память ($displayName)...")
                     }
 
-                    val error = LlamaBridge.nativeLoadModel(
-                        pathToUse,
-                        4096,
-                        _uiState.value.threadCount
-                    )
-
-                    if (error.isEmpty()) {
-                        LlamaBridge.isModelLoaded = true
+                    val outcome = loadNativeModel(pathToUse)
+                    val info = outcome.info
+                    if (outcome.error.isEmpty() && info?.modelLoaded == true) {
+                        Unit
                         val direct = if (File(pathToUse).exists() && File(pathToUse).length() > 0) pathToUse else null
                         saveLastModelInfo(direct, uri.toString(), displayName)
                         _uiState.update {
@@ -1253,37 +1555,53 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                                 isModelLoaded = true,
                                 isLoadingModel = false,
                                 modelPath = displayName,
-                                statusMessage = "Модель готова: $displayName"
+                                localModelInfo = info,
+                                localModelErrorCode = "",
+                                statusMessage = if (info.isQwen2Moe) {
+                                    localReadyMessage(displayName, info)
+                                } else {
+                                    "Модель готова: $displayName"
+                                }
                             )
                         }
                         updateRamUsage()
                         return@launch
                     } else {
-                        Log.w(TAG, "Не удалось загрузить напрямую ($pathToUse): $error")
-                        openPfd?.close()
-                        openPfd = null
-
-                        val isFatalModelError = error.contains("unknown model architecture") ||
-                                                error.contains("unsupported") ||
-                                                error.contains("нехватка памяти") ||
-                                                error.contains("out of memory") ||
-                                                error.contains("cannot allocate")
-
-                        if (isFatalModelError) {
-                            val friendlyError = formatLoadError(error)
+                        Log.w(TAG, "Не удалось загрузить напрямую ($pathToUse): ${outcome.error}")
+                        val errorCode = info?.errorCode.orEmpty()
+                        // Preserve the legacy dense fallback. A file-verified
+                        // MoE may retry only an open/descriptor failure; validation,
+                        // admission, cancellation, and load failures are fatal.
+                        val isMoe = info?.isQwen2Moe == true
+                        val legacyFatal = outcome.error.contains("unknown model architecture") ||
+                            outcome.error.contains("unsupported") ||
+                            outcome.error.contains("нехватка памяти") ||
+                            outcome.error.contains("out of memory") ||
+                            outcome.error.contains("cannot allocate")
+                        val canRetryFromCache = errorCode == "E_GGUF_OPEN" ||
+                            (!isMoe && !legacyFatal)
+                        if (!canRetryFromCache) {
+                            openPfd?.close()
+                            openPfd = null
+                            Unit
                             _uiState.update {
                                 it.copy(
                                     isModelLoaded = false,
                                     isLoadingModel = false,
-                                    statusMessage = friendlyError
+                                    localModelInfo = info,
+                                    localModelErrorCode = errorCode,
+                                    statusMessage = formatLoadError(outcome.error, if (info?.isQwen2Moe == true) errorCode else "")
                                 )
                             }
                             updateRamUsage()
                             return@launch
                         }
-
+                        openPfd?.close()
+                        openPfd = null
                         _uiState.update {
                             it.copy(
+                                localModelInfo = null,
+                                localModelErrorCode = "",
                                 statusMessage = "Прямой доступ не удался. Проверка места для локального кэша..."
                             )
                         }
@@ -1356,6 +1674,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun loadModelInternal(path: String, displayName: String) {
+        if (!LLMFlags.LOCAL_GGUF_ENABLED) return
         _uiState.update {
             it.copy(
                 isLoadingModel = true,
@@ -1364,50 +1683,80 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         }
         updateRamUsage()
 
-        val error = LlamaBridge.nativeLoadModel(
-            path,
-            4096,
-            _uiState.value.threadCount
-        )
-
-        if (error.isEmpty()) {
-            LlamaBridge.isModelLoaded = true
+        val outcome = loadNativeModel(path)
+        val info = outcome.info
+        if (outcome.error.isEmpty() && info?.modelLoaded == true) {
+            Unit
             saveLastModelInfo(path, null, displayName)
             _uiState.update {
                 it.copy(
                     isModelLoaded = true,
                     isLoadingModel = false,
                     modelPath = displayName,
-                    statusMessage = "Модель готова: $displayName"
+                    localModelInfo = info,
+                    localModelErrorCode = "",
+                    statusMessage = if (info.isQwen2Moe) {
+                        localReadyMessage(displayName, info)
+                    } else {
+                        "Модель готова: $displayName"
+                    }
                 )
             }
         } else {
-            val friendlyError = formatLoadError(error)
+            val errorCode = info?.errorCode.orEmpty()
+            Unit
             _uiState.update {
                 it.copy(
                     isModelLoaded = false,
                     isLoadingModel = false,
-                    statusMessage = friendlyError
+                    localModelInfo = info,
+                    localModelErrorCode = errorCode,
+                    statusMessage = formatLoadError(outcome.error, if (info?.isQwen2Moe == true) errorCode else "")
                 )
             }
         }
         updateRamUsage()
     }
 
-    private fun formatLoadError(error: String): String {
-        return when {
-            error.contains("unknown model architecture: 'qwen35'") || error.contains("'qwen35'") ->
-                "Архитектура 'qwen35' (Qwen 3.5) содержит гибридные слои DeltaNet и не поддерживается мобильным llama.cpp. Используйте официальные модели линейки Qwen 2.5 (архитектура 'qwen2') или Llama-3.2."
-            error.contains("unknown model architecture") ->
-                "Неподдерживаемая архитектура ($error). Поддерживаются архитектуры: Qwen 2.5 (qwen2), LLaMA 3/3.2 (llama), Gemma 2 (gemma2), Mistral, Phi-3."
-            error.contains("недостаточно памяти") || error.contains("out of memory") ->
-                "Недостаточно RAM для модели. Выберите модель 1.5B или закройте тяжелые приложения."
-            else -> error
+    private fun formatLoadError(error: String, errorCode: String = ""): String {
+        return when (errorCode) {
+            "E_CANCELLED" -> "Загрузка модели отменена"
+            "E_MEMORY_UNKNOWN" -> "Не удалось определить доступную RAM. Загрузка qwen2moe заблокирована."
+            "E_MEMORY_INSUFFICIENT" -> "Недостаточно RAM для модели и KV-кэша. Выберите меньшую модель или закройте тяжелые приложения."
+            "E_MEMORY_ESTIMATE_OVERFLOW" -> "Некорректные размеры модели: оценка памяти переполняет вычисления."
+            "E_CONTEXT_CREATE" -> "Не удалось создать контекст модели после проверки памяти."
+            "E_MODEL_LOAD" -> "Не удалось загрузить веса GGUF: $error"
+            "E_GGUF_OPEN" -> "Не удалось открыть файл модели: $error"
+            "E_MMAP_UNSUPPORTED" -> "Для qwen2moe требуется mmap. Неподдерживаемый fallback в RAM отключён."
+            "E_TOP_K_INVALID" -> "Некорректные expert_count/top_k в GGUF. Значения не подставляются по умолчанию."
+            "E_ARCH_UNSUPPORTED" -> "Архитектура не поддерживается этим MVP. Поддерживается только file-verified qwen2moe для MoE."
+            "E_METADATA_MISSING", "E_METADATA_TYPE", "E_METADATA_VALUE",
+            "E_TENSOR_MISSING", "E_TENSOR_TYPE", "E_TENSOR_SHAPE", "E_TENSOR_UNEXPECTED",
+            "E_GGUF_INVALID", "E_GGUF_TRUNCATED", "E_GGUF_UNSUPPORTED", "E_GGUF_SHARDED" ->
+                "Некорректный или неподдерживаемый GGUF ($errorCode): $error"
+            else -> when {
+                error.contains("unknown model architecture: 'qwen35'") || error.contains("'qwen35'") ->
+                    "Архитектура 'qwen35' (Qwen 3.5) содержит гибридные слои DeltaNet и не поддерживается мобильным llama.cpp. Используйте официальные модели линейки Qwen 2.5 (архитектура 'qwen2') или Llama-3.2."
+                error.contains("unknown model architecture") ->
+                    "Неподдерживаемая архитектура ($error). Поддерживаются архитектуры: Qwen 2.5 (qwen2), LLaMA 3/3.2 (llama), Gemma 2 (gemma2), Mistral, Phi-3."
+                error.contains("недостаточно памяти") || error.contains("out of memory") ->
+                    "Недостаточно RAM для модели. Выберите модель 1.5B или закройте тяжелые приложения."
+                else -> error
+            }
         }
     }
 
     fun loadModel(filePath: String) {
+        if (!LLMFlags.LOCAL_GGUF_ENABLED) {
+            _uiState.update { it.copy(statusMessage = "Выберите облачный провайдер") }
+            return
+        }
         val fileName = File(filePath).name
+        // A direct path does not need the descriptor used by a previous SAF
+        // load. Keep that descriptor only while native code is using its
+        // /proc/self/fd path.
+        openPfd?.close()
+        openPfd = null
         viewModelScope.launch(Dispatchers.IO) {
             loadModelInternal(filePath, fileName)
         }
@@ -1447,15 +1796,27 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val assistantMessage = ChatMessage(role = MessageRole.ASSISTANT, text = "", isStreaming = true)
         val assistantId = assistantMessage.id
         val chatIdSnapshot = snapshot.currentChatId
-        val toolLoopOn = snapshot.deepSeekToolLoopEnabled
+        val toolLoopOn = snapshot.deepSeekToolLoopEnabled &&
+            snapshot.executionMode == AgentExecutionMode.BUILD
         val enabledTools = snapshot.deepSeekEnabledTools
         val systemPrefix = buildDeepSeekSystemPrefix(
             skillsEnabled = snapshot.deepSeekSkillsEnabled,
             skills = snapshot.skills,
             userPrompt = prompt,
             termuxStatus = snapshot.termuxStatus,
-            searchEngine = snapshot.browserSearchEngine
+            searchEngine = snapshot.browserSearchEngine,
+            executionMode = snapshot.executionMode
         )
+        // The ordinary WebView path has no system-message channel. In PLAN,
+        // prepend the plan-only prefix so the remote model receives the same
+        // instruction without enabling the tool loop.
+        val exchangePrompt = if (snapshot.executionMode == AgentExecutionMode.PLAN &&
+            systemPrefix.isNotBlank()
+        ) {
+            systemPrefix.trimEnd() + "\n\n" + prompt
+        } else {
+            prompt
+        }
 
         _uiState.update {
             it.copy(
@@ -1535,9 +1896,14 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                     controller.runToolLoop(
                         web = web,
                         userPrompt = prompt,
-                        policy = DeepSeekWebController.ToolPolicy(enabledTools = enabledTools),
+                        policy = DeepSeekWebController.ToolPolicy(
+                            enabledTools = enabledTools,
+                            executionMode = snapshot.executionMode
+                        ),
                         systemPrefix = systemPrefix,
-                        isCancelled = { isRemoteCancelled },
+                        isCancelled = {
+                            isRemoteCancelled || _uiState.value.executionMode == AgentExecutionMode.PLAN
+                        },
                         onStatus = { s -> _uiState.update { it.copy(activeToolStatus = s) } },
                         onPartial = { p -> patchAssistant(p, true) }
                     )
@@ -1562,12 +1928,12 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             // Запоминаем текст последнего ответа ДО отправки: иначе старый ответ
             // с прошлого запроса принимался за новый, и чат «висел» в ожидании.
             val baseline = runCatching { controller.readLastAnswer(web) }.getOrNull()
-            val sendReport = controller.sendMessageChecked(web, prompt)
+            val sendReport = controller.sendMessageChecked(web, exchangePrompt)
             if (!sendReport.ok) {
                 fail(sendReport.reason.ifBlank { "Не удалось отправить сообщение в веб-чат DeepSeek" })
                 return@launch
             }
-            val answer = controller.waitForAnswer(web, baseline, onProgress = { p -> patchAssistant(p, true) }, sentPrompt = prompt)
+            val answer = controller.waitForAnswer(web, baseline, onProgress = { p -> patchAssistant(p, true) }, sentPrompt = exchangePrompt)
             val text = answer?.trim().orEmpty()
             if (text.isEmpty()) {
                 fail("Не удалось прочитать ответ DeepSeek за отведённое время. Ответ мог прийти — откройте веб-чат кнопкой «🌐» и проверьте.")
@@ -1585,6 +1951,15 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         useCurrentUiAttachment: Boolean = true
     ) {
         val stateSnapshot = _uiState.value
+        if (!stateSnapshot.providerSelected || stateSnapshot.providerType == LLMProviderType.LOCAL_GGUF) {
+            _uiState.update {
+                it.copy(
+                    statusMessage = "Выберите облачный провайдер",
+                    isProviderDialogVisible = true
+                )
+            }
+            return
+        }
         if (stateSnapshot.isGenerating) {
             if (useCurrentUiAttachment) {
                 enqueueFollowUp(userText)
@@ -1624,25 +1999,42 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val isLocal = stateSnapshot.providerType == LLMProviderType.LOCAL_GGUF
-        if (isLocal && !stateSnapshot.isModelLoaded) return
-        if (stateSnapshot.providerType == LLMProviderType.CUSTOM_OPENAI && stateSnapshot.customBaseUrl.isBlank()) {
-            _uiState.update {
-                it.copy(
-                    statusMessage = "Укажите Base URL для своего OpenAI API",
-                    isProviderDialogVisible = true
-                )
+        // Готовность определяет ModelClientFactory (фичефлаг локального GGUF,
+        // Base URL, API-ключ); внутри логики шагов провайдер не проверяется.
+        when (ModelClientFactory.readiness(
+            provider = stateSnapshot.providerType,
+            isModelLoaded = false,
+            customBaseUrl = stateSnapshot.customBaseUrl,
+            hasCurrentApiKey = stateSnapshot.hasCurrentApiKey
+        )) {
+            ModelReadiness.Ready -> Unit
+            ModelReadiness.LocalDisabled -> {
+                _uiState.update {
+                    it.copy(
+                        statusMessage = "Выберите облачный провайдер",
+                        isProviderDialogVisible = true
+                    )
+                }
+                return
             }
-            return
-        }
-        if (!isLocal && stateSnapshot.providerType.requiresApiKey && !stateSnapshot.hasCurrentApiKey) {
-            _uiState.update {
-                it.copy(
-                    statusMessage = "Укажите API-ключ для ${stateSnapshot.providerType.displayName}",
-                    isProviderDialogVisible = true
-                )
+            ModelReadiness.MissingBaseUrl -> {
+                _uiState.update {
+                    it.copy(
+                        statusMessage = "Укажите Base URL для своего OpenAI API",
+                        isProviderDialogVisible = true
+                    )
+                }
+                return
             }
-            return
+            ModelReadiness.MissingApiKey -> {
+                _uiState.update {
+                    it.copy(
+                        statusMessage = "Укажите API-ключ для ${stateSnapshot.providerType.displayName}",
+                        isProviderDialogVisible = true
+                    )
+                }
+                return
+            }
         }
 
         val displayUserText = if (attached != null) {
@@ -1667,13 +2059,16 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val assistantMsgId = assistantMessage.id
         val existingChatId = stateSnapshot.currentChatId
         val activeProvider = stateSnapshot.providerType
+        // Stage C has no local transport; keep every agent/cloud branch on the
+        // cloud path even if an old in-memory state is supplied by a test.
+        val isLocalGguf = false
         val activeCustomBaseUrl = stateSnapshot.customBaseUrl
         val activeRemoteModel = stateSnapshot.openCodeSelectedModel
-        val activeTemperature = stateSnapshot.temperature
-        val activeTopP = stateSnapshot.topP
+        val activeTemperature = CLOUD_TEMPERATURE
+        val activeTopP = CLOUD_TOP_P
         val baseSysPrompt = stateSnapshot.systemPrompt.trim()
         val agentEnabled = stateSnapshot.agentModeEnabled
-        val activePlanOnlyMode = stateSnapshot.planOnlyMode
+        val activeExecutionMode = stateSnapshot.executionMode
         val activeConfirmMode = stateSnapshot.agentConfirmationMode
         val activeThinkingEnabled = stateSnapshot.thinkingEnabled
         val activeSkillsSnapshot = stateSnapshot.skills
@@ -1701,7 +2096,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         generationJob = viewModelScope.launch(Dispatchers.IO) {
             if (!isActiveEpoch()) return@launch
 
-            val activeApiKey = if (!isLocal) SecureKeyStore.getKey(getApplication(), activeProvider) else ""
+            val activeApiKey = SecureKeyStore.getKey(getApplication(), activeProvider)
 
             val currentChatId = existingChatId.ifBlank {
                 val newId = UUID.randomUUID().toString()
@@ -1710,6 +2105,40 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update { it.copy(currentChatId = newId) }
                 }
                 newId
+            }
+
+            // The provider catalog is the source of the model context budget.
+            // This is a background request and is skipped for local/web transports.
+            if (agentEnabled && activeProvider != LLMProviderType.LOCAL_GGUF &&
+                activeProvider != LLMProviderType.DEEPSEEK_WEB
+            ) {
+                OpenCodeClient.ensureContextWindow(
+                    provider = activeProvider,
+                    apiKey = activeApiKey,
+                    model = activeRemoteModel,
+                    customBaseUrl = activeCustomBaseUrl
+                )
+            }
+
+            // Единый транспорт: дальше в sendMessage провайдер не проверяется —
+            // поведение берётся из modelClient.capabilities.
+            val modelClient: ModelClient = ModelClientFactory.create(
+                provider = activeProvider,
+                apiKey = activeApiKey,
+                model = activeRemoteModel,
+                temperature = activeTemperature,
+                topP = activeTopP,
+                customBaseUrl = activeCustomBaseUrl,
+                thinkingEnabled = activeThinkingEnabled,
+                conversationId = currentChatId
+            )
+
+            // V2 applies only to the main cloud agent run. SubagentRunner builds
+            // its own config and deliberately leaves openCodeLimits null.
+            val openCodeLimits = if (agentEnabled && !modelClient.capabilities.isLocal) {
+                OpenCodeLimits.DEFAULT
+            } else {
+                null
             }
 
             // Сохраняем сообщение пользователя в БД
@@ -1727,16 +2156,36 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            // Собираем историю диалога (последние 10 сообщений; для локального GGUF — 6 для экономии контекста)
-            val historyForPrompt = previousMessages.takeLast(if (isLocal) 6 else 10)
-            val rolesList = mutableListOf<String>()
-            val contentsList = mutableListOf<String>()
+            // A checkpoint is valid only for the assistant message that produced
+            // it. This prevents an old compaction from being reused after rollback.
+            val restoredCompaction = if (openCodeLimits != null) {
+                compactionCheckpointStore.load(
+                    chatId = currentChatId,
+                    sourceMessageId = previousMessages.lastOrNull()?.id.orEmpty(),
+                )
+            } else {
+                null
+            }
+
+            // Keep the full transcript until Compactor can summarize the old
+            // part and retain a token-bounded tail. Dropping it here without a
+            // summary would cause the very context loss this policy is meant to
+            // prevent. Local GGUF retains its existing historyLimit behavior.
+            val historyForPrompt = when {
+                restoredCompaction != null -> emptyList<ChatMessage>()
+                openCodeLimits != null -> previousMessages
+                else -> previousMessages.takeLast(modelClient.capabilities.historyLimit)
+            }
+            val initialHistory = mutableListOf<ApiChatMessage>()
 
             // 1. Системный промпт + активные скиллы + телеметрия устройства + инструкции агента + директива размышлений
             val resolvedSkills = SkillManager.resolveSkillsForPrompt(
                 allSkills = activeSkillsSnapshot,
                 userPrompt = prompt,
-                isLocalCompact = isLocal
+                isLocalCompact = modelClient.capabilities.compactSkills,
+                // Local ordinary chat stays clean; explicit local agent mode and
+                // every cloud provider retain the existing automatic skills.
+                includeEnabledSkills = !isLocalGguf || agentEnabled
             )
             val effectiveUserPromptText = resolvedSkills.cleanedPrompt
 
@@ -1751,18 +2200,26 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 ""
             }
 
-            val agentPrompt = if (agentEnabled) {
+            val initialTodos = if (agentEnabled) dbHelper.getTodos(currentChatId) else emptyList()
+            // PLAN gets only the explicit planning directive below; never add the
+            // BUILD tool schema or its tool-calling instructions to the prompt.
+            val agentPrompt = if (agentEnabled && activeExecutionMode == AgentExecutionMode.BUILD) {
                 val tStatus = TermuxBridge.checkStatus(getApplication())
                 if (isActiveEpoch()) {
                     _uiState.update { it.copy(termuxStatus = tStatus) }
                 }
-                AgentTools.buildAgentSystemPrompt(tStatus, stateSnapshot.browserSearchEngine)
+                AgentTools.buildAgentSystemPrompt(
+                    termuxStatus = tStatus,
+                    searchEngine = stateSnapshot.browserSearchEngine,
+                    todos = initialTodos,
+                    executionMode = activeExecutionMode
+                )
             } else {
                 ""
             }
 
             // Use saved discovery results only: don't block every chat turn on network/Termux MCP handshakes.
-            val availableMcpTools = if (agentEnabled && !activePlanOnlyMode) {
+            val availableMcpTools = if (agentEnabled && activeExecutionMode == AgentExecutionMode.BUILD) {
                 McpManager.getCachedTools(getApplication())
             } else emptyList()
 
@@ -1780,28 +2237,38 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 telemetryContext,
                 agentPrompt,
                 mcpPrompt,
-                if (activePlanOnlyMode) "РЕЖИМ ПЛАНА (READ-ONLY): ничего не изменяй и не выполняй действия. Не вызывай инструменты и не открывай/редактируй файлы или сайты. Только проанализируй задачу и выдай пошаговый план, риски и ожидаемые результаты. Выполнение возможно только после явного переключения пользователя в режим Direct." else "РЕЖИМ DIRECT: пользователь разрешил выполнять действия согласно настройкам агента и запрашивать предусмотренные подтверждения.",
+                if (isLocalGguf && !agentEnabled) "" else if (activeExecutionMode == AgentExecutionMode.PLAN) "РЕЖИМ ПЛАНА (READ-ONLY): ничего не изменяй и не выполняй действия. Не вызывай инструменты и не открывай/редактируй файлы или сайты. Только проанализируй задачу и выдай пошаговый план, риски и ожидаемые результаты. Выполнение возможно только после явного переключения пользователя в режим BUILD." else "РЕЖИМ BUILD: пользователь разрешил выполнять действия согласно настройкам агента и запрашивать предусмотренные подтверждения.",
                 thinkingDirective
             )
                 .filter { it.isNotBlank() }
                 .joinToString("\n\n")
 
-            if (effectiveSysPrompt.isNotBlank()) {
-                rolesList.add("system")
-                contentsList.add(effectiveSysPrompt)
-            }
+            if (restoredCompaction != null) {
+                // The checkpoint already contains the compacted prefix and its
+                // retained tail. Refresh only the system instructions, not the
+                // visible chat messages.
+                initialHistory.addAll(
+                    Compactor.restoreHistory(restoredCompaction, effectiveSysPrompt),
+                )
+            } else {
+                if (effectiveSysPrompt.isNotBlank()) {
+                    initialHistory.add(ApiChatMessage("system", effectiveSysPrompt))
+                }
 
-            // 2. История предыдущих реплик (очищаем <think> и <agent_steps*> для экономии контекста и совместимости с DeepSeek R1 / Qwen3)
-            for (msg in historyForPrompt) {
-                if (msg.role == MessageRole.USER) {
-                    rolesList.add("user")
-                    contentsList.add(msg.text)
-                } else if (msg.role == MessageRole.ASSISTANT && msg.text.isNotBlank()) {
-                    val parsed = ThoughtParser.parse(msg.text, isStreaming = false)
-                    val cleanText = parsed.answerText.trim()
-                    if (cleanText.isNotBlank()) {
-                        rolesList.add("assistant")
-                        contentsList.add(cleanText)
+                // 2. История предыдущих реплик (очищаем <think> и <agent_steps*> для экономии контекста и совместимости с DeepSeek R1 / Qwen3)
+                for (msg in historyForPrompt) {
+                    if (msg.role == MessageRole.USER) {
+                        initialHistory.add(ApiChatMessage("user", msg.text))
+                    } else if (msg.role == MessageRole.ASSISTANT && msg.text.isNotBlank()) {
+                        val parsed = ThoughtParser.parse(msg.text, isStreaming = false)
+                        val cleanText = if (openCodeLimits != null) {
+                            OpenCodeLimits.historyContent(parsed.answerText, parsed.agentSteps)
+                        } else {
+                            parsed.answerText.trim()
+                        }
+                        if (cleanText.isNotBlank()) {
+                            initialHistory.add(ApiChatMessage("assistant", cleanText))
+                        }
                     }
                 }
             }
@@ -1826,602 +2293,541 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             currentImageDataUrls.addAll(localImages)
             val finalUserPromptForModel = filePrefix + enrichedPrompt
 
-            rolesList.add("user")
-            contentsList.add(finalUserPromptForModel)
-
-            val maxSteps = if (agentEnabled) MAX_AGENT_STEPS else 1
-            val agentSteps = mutableListOf<AgentStepLog>()
-            val startTime = System.currentTimeMillis()
-            var totalTokens = 0
-            var finalStepText = ""
-            var accumulatedAnswerParts = StringBuilder()
-
-            // Ветка 1: Внешний облачный API (DeepSeek / OpenRouter / Groq / OpenCode ZEN / GO) с многошаговым самовосстанавливающимся агентным циклом
-            if (!isLocal) {
-                val apiMessages = ArrayList<ApiChatMessage>(rolesList.size)
-                for (i in 0 until rolesList.size) {
-                    val isCurrentUserMsg = (i == rolesList.lastIndex && rolesList[i] == "user")
-                    apiMessages.add(
-                        ApiChatMessage(
-                            role = rolesList[i],
-                            content = contentsList[i],
-                            imageDataUrls = if (isCurrentUserMsg) currentImageDataUrls else emptyList()
-                        )
-                    )
-                }
-
-                var consecutiveRecoveries = 0
-                var lengthContinuationUsed = false
-
-                try {
-                    for (step in 1..maxSteps) {
-                        if (isRemoteCancelled || !isActiveEpoch()) break
-                        val stepBuilder = StringBuilder()
-                        val stepsPrefix = buildStepsPrefix(agentSteps)
-                        val priorContinuationPrefix = if (accumulatedAnswerParts.isNotEmpty()) {
-                            accumulatedAnswerParts.toString() + "\n"
-                        } else ""
-
-                        val streamRes = OpenCodeClient.streamChatCompletions(
-                            provider = activeProvider,
-                            apiKey = activeApiKey,
-                            model = activeRemoteModel,
-                            messages = apiMessages,
-                            conversationId = currentChatId,
-                            temperature = activeTemperature,
-                            customBaseUrl = activeCustomBaseUrl,
-                            thinkingEnabled = activeThinkingEnabled,
-                            onToken = { tokenPiece ->
-                                if (!isRemoteCancelled && isActiveEpoch()) {
-                                    totalTokens++
-                                    stepBuilder.append(tokenPiece)
-                                    val currentStepClean = ThoughtParser.cleanStopTokens(stepBuilder.toString())
-                                    val liveDisplay = stepsPrefix + priorContinuationPrefix + currentStepClean
-                                    val elapsedSec = (System.currentTimeMillis() - startTime) / 1000f
-                                    val speed = if (elapsedSec > 0.05f) totalTokens / elapsedSec else 0.0f
-
-                                    _uiState.update { current ->
-                                        val msgs = current.messages.map { m ->
-                                            if (m.id == assistantMsgId) {
-                                                m.copy(text = liveDisplay, tokensPerSec = speed, isStreaming = true)
-                                            } else {
-                                                m
-                                            }
-                                        }
-                                        current.copy(
-                                            messages = msgs,
-                                            totalTokensGenerated = totalTokens,
-                                            tokensPerSecond = speed,
-                                            generationTimeSeconds = elapsedSec
-                                        )
-                                    }
-                                }
-                            },
-                            isCancelled = { isRemoteCancelled || !isActiveEpoch() }
-                        )
-
-                        if (!isActiveEpoch()) return@launch
-                        val stepRaw = ThoughtParser.cleanStopTokens(stepBuilder.toString())
-                        finalStepText = if (priorContinuationPrefix.isNotEmpty()) {
-                            priorContinuationPrefix + stepRaw
-                        } else {
-                            stepRaw
-                        }
-
-                        val extraction = if (agentEnabled && !activePlanOnlyMode && !isRemoteCancelled) {
-                            AgentTools.extractToolCallsDetailed(stepRaw)
-                        } else {
-                            ToolCallExtraction(emptyList())
-                        }
-                        val toolCalls = when {
-                            extraction.calls.isNotEmpty() -> extraction.calls
-                            agentEnabled && !activePlanOnlyMode && !isRemoteCancelled && streamRes.nativeToolCalls.isNotEmpty() -> streamRes.nativeToolCalls
-                            else -> emptyList()
-                        }
-
-                        if (toolCalls.isNotEmpty()) {
-                            val stepReasoning = ThoughtParser.parse(stepRaw, isStreaming = false).thinkingText.orEmpty()
-                            consecutiveRecoveries = 0
-                            accumulatedAnswerParts = StringBuilder()
-
-                            if (step < maxSteps) {
-                                // Выполняем запрошенные агентом инструменты (с подтверждением опасных действий!)
-                                val batch = executeAgentToolCalls(
-                                    calls = toolCalls,
-                                    confirmMode = activeConfirmMode,
-                                    agentSteps = agentSteps,
-                                    assistantMsgId = assistantMsgId,
-                                    reasoningText = stepReasoning,
-                                    isCancelled = { isRemoteCancelled || !isActiveEpoch() }
-                                )
-                                if (isRemoteCancelled || !isActiveEpoch()) break
-
-                                // ВАЖНО: Передаём в историю ЧИСТЫЙ assistant-ход БЕЗ <think>...</think>,
-                                // иначе DeepSeek-R1 / Qwen3 обрывают рассуждение с </think> или </tool_call>!
-                                apiMessages.add(
-                                    ApiChatMessage(
-                                        "assistant",
-                                        AgentTools.buildAssistantTurnForHistory(stepRaw, toolCalls)
-                                    )
-                                )
-                                val visionImages = if (activeProvider.supportsVision) batch.imageDataUrls else emptyList()
-                                apiMessages.add(
-                                    ApiChatMessage(
-                                        role = "user",
-                                        content = "${batch.observation}\n\nПроанализируй результат и продолжи выполнение задачи (вызови следующий инструмент через <tool_call>, если нужно) или дай итоговый ответ пользователю на русском языке.",
-                                        imageDataUrls = visionImages
-                                    )
-                                )
-                                _uiState.update { it.copy(statusMessage = "Агент анализирует результат (шаг ${step + 1})...") }
-                                continue
-                            } else {
-                                // Достигнут лимит шагов — просим модель подвести аккуратный итог вместо резкого обрыва
-                                apiMessages.add(
-                                    ApiChatMessage(
-                                        "assistant",
-                                        AgentTools.buildAssistantTurnForHistory(stepRaw, toolCalls)
-                                    )
-                                )
-                                apiMessages.add(
-                                    ApiChatMessage(
-                                        "user",
-                                        "Достигнут лимит шагов агента ($maxSteps). Не вызывай больше инструменты — кратко подведи итог выполненных действий и укажи, что осталось сделать, на русском языке."
-                                    )
-                                )
-                                _uiState.update { it.copy(statusMessage = "Агент формирует итог...") }
-                                val summaryBuilder = StringBuilder()
-                                val finalStepsPrefix = buildStepsPrefix(agentSteps)
-                                OpenCodeClient.streamChatCompletions(
-                                    provider = activeProvider,
-                                    apiKey = activeApiKey,
-                                    model = activeRemoteModel,
-                                    messages = apiMessages,
-                                    conversationId = currentChatId,
-                                    temperature = activeTemperature,
-                                    customBaseUrl = activeCustomBaseUrl,
-                                    thinkingEnabled = activeThinkingEnabled,
-                                    onToken = { piece ->
-                                        if (!isRemoteCancelled && isActiveEpoch()) {
-                                            totalTokens++
-                                            summaryBuilder.append(piece)
-                                            val liveDisplay = finalStepsPrefix + ThoughtParser.cleanStopTokens(summaryBuilder.toString())
-                                            val elapsedSec = (System.currentTimeMillis() - startTime) / 1000f
-                                            val speed = if (elapsedSec > 0.05f) totalTokens / elapsedSec else 0.0f
-                                            _uiState.update { current ->
-                                                val msgs = current.messages.map { m ->
-                                                    if (m.id == assistantMsgId) m.copy(text = liveDisplay, tokensPerSec = speed, isStreaming = true) else m
-                                                }
-                                                current.copy(messages = msgs, totalTokensGenerated = totalTokens, tokensPerSecond = speed, generationTimeSeconds = elapsedSec)
-                                            }
-                                        }
-                                    },
-                                    isCancelled = { isRemoteCancelled || !isActiveEpoch() }
-                                )
-                                finalStepText = ThoughtParser.cleanStopTokens(summaryBuilder.toString())
-                                break
-                            }
-                        }
-
-                        // Инструменты не извлечены — проверяем, не произошла ли ложная остановка
-                        // (битый <tool_call>, висячий </tool_call>, пустой ответ после </think> или обрыв по length)
-                        if (agentEnabled && !isRemoteCancelled && step < maxSteps) {
-                            val parsedStep = ThoughtParser.parse(stepRaw, isStreaming = false)
-
-                            if (extraction.hadMalformedAttempt && consecutiveRecoveries < MAX_CONSECUTIVE_RECOVERIES) {
-                                consecutiveRecoveries++
-                                val cleanNote = parsedStep.answerText.take(400).ifBlank { "(некорректный вызов инструмента)" }
-                                apiMessages.add(ApiChatMessage("assistant", cleanNote))
-                                apiMessages.add(
-                                    ApiChatMessage(
-                                        "user",
-                                        "Ошибка разбора <tool_call>: ${extraction.malformedReason ?: "некорректный JSON"}. " +
-                                        "Повтори вызов инструмента в строго валидном JSON внутри <tool_call>{\"tool\": \"имя\", \"args\": {...}}</tool_call> " +
-                                        "(экранируй переносы строк как \\n и кавычки как \\\"). Не пиши лишних тегов."
-                                    )
-                                )
-                                _uiState.update { it.copy(statusMessage = "Агент исправляет формат команды (попытка $consecutiveRecoveries)...") }
-                                continue
-                            }
-
-                            if (parsedStep.answerText.isBlank() && consecutiveRecoveries < MAX_CONSECUTIVE_RECOVERIES) {
-                                consecutiveRecoveries++
-                                val nudge = if (streamRes.finishReason == "length") {
-                                    "Твои рассуждения оборвались по лимиту длины ответа. Сразу вызови нужный инструмент через <tool_call> или кратко ответь пользователю на русском языке."
-                                } else {
-                                    "Ты завершил рассуждение, но не вызвал инструмент и не написал ответ пользователю. " +
-                                    "Если нужно выполнить действие — выведи валидный блок <tool_call>{\"tool\": \"...\", \"args\": {...}}</tool_call>, " +
-                                    "иначе дай понятный итоговый ответ пользователю на русском языке."
-                                }
-                                // Соблюдаем строгое чередование user -> assistant -> user (важно для DeepSeek R1 / Anthropic / Qwen)
-                                apiMessages.add(ApiChatMessage("assistant", "(рассуждение завершено)"))
-                                apiMessages.add(ApiChatMessage("user", nudge))
-                                _uiState.update { it.copy(statusMessage = "Агент продолжает работу после рассуждения...") }
-                                continue
-                            }
-
-                            if (streamRes.finishReason == "length" && parsedStep.answerText.isNotBlank() && !lengthContinuationUsed) {
-                                lengthContinuationUsed = true
-                                accumulatedAnswerParts.append(parsedStep.answerText)
-                                apiMessages.add(ApiChatMessage("assistant", parsedStep.answerText))
-                                apiMessages.add(
-                                    ApiChatMessage(
-                                        "user",
-                                        "Твой ответ оборвался из-за лимита длины. Продолжи строго с того места, где остановился, не повторяя уже написанное."
-                                    )
-                                )
-                                _uiState.update { it.copy(statusMessage = "Агент продолжает обрезанный ответ...") }
-                                continue
-                            }
-                        }
-
-                        break
-                    }
-
-                    if (!isActiveEpoch()) return@launch
-
-                    val totalElapsed = (System.currentTimeMillis() - startTime) / 1000f
-                    val finalSpeed = if (totalElapsed > 0.05f) totalTokens / totalElapsed else 0.0f
-                    val cleanFinalBody = AgentTools.stripToolCallBlocks(finalStepText)
-                    val finalText = buildStepsPrefix(agentSteps) + cleanFinalBody
-                    val wasCancelled = isRemoteCancelled
-
-                    val completedMsg = ChatMessage(
-                        id = assistantMsgId,
-                        role = MessageRole.ASSISTANT,
-                        text = finalText,
-                        tokensPerSec = finalSpeed,
-                        isStreaming = false
-                    )
-                    dbHelper.saveMessage(currentChatId, completedMsg)
-                    val refreshedSessions = dbHelper.getAllSessions()
-
-                    val fileNote = if (loadedLocalFiles.isNotEmpty()) " (файлы: ${loadedLocalFiles.joinToString()})" else ""
-                    val stepsNote = if (agentSteps.isNotEmpty()) " • действий: ${agentSteps.size}" else ""
-                    val doneStatus = if (wasCancelled) {
-                        "Генерация остановлена пользователем"
-                    } else {
-                        "Готово. Токенов: $totalTokens (~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
-                    }
-
-                    _uiState.update { current ->
-                        val msgs = current.messages.map { m ->
-                            if (m.id == assistantMsgId) completedMsg else m
-                        }
-                        current.copy(
-                            messages = msgs,
-                            chatSessions = refreshedSessions,
-                            isGenerating = false,
-                            pendingToolApproval = null,
-                            activeToolStatus = null,
-                            statusMessage = doneStatus,
-                            tokensPerSecond = finalSpeed,
-                            generationTimeSeconds = totalElapsed
-                        )
-                    }
-
-                    // Обновляем виджет на рабочем столе (передаем чистый ответ без <think> и <agent_steps_json>)
-                    val widgetAnswer = ThoughtParser.parse(finalText, isStreaming = false).answerText.ifBlank { finalText }
-                    if (widgetAnswer.isNotBlank()) {
-                        LLMWidgetProvider.updateAllWidgets(
-                            getApplication(),
-                            prompt,
-                            widgetAnswer,
-                            "${activeProvider.displayName} • $activeRemoteModel"
-                        )
-                    }
-
-                    // Если во время ответа пользователь поставил дополнение в очередь — отправляем его строго ПОСЛЕ завершения текущего ответа
-                    if (!wasCancelled && isActiveEpoch()) {
-                        dispatchNextQueuedFollowUp(currentChatId)
-                    }
-                } catch (e: Exception) {
-                    if (!isActiveEpoch()) return@launch
-                    Log.e(TAG, "Ошибка генерации через ${activeProvider.displayName}: ${e.message}")
-                    val errText = buildStepsPrefix(agentSteps) +
-                        "⚠️ Ошибка API (${activeProvider.displayName}): ${e.message ?: "Сбой соединения"}"
-                    val errorMsg = ChatMessage(
-                        id = assistantMsgId,
-                        role = MessageRole.ASSISTANT,
-                        text = errText,
-                        isStreaming = false
-                    )
-                    dbHelper.saveMessage(currentChatId, errorMsg)
-                    _uiState.update { current ->
-                        val msgs = current.messages.map { m ->
-                            if (m.id == assistantMsgId) errorMsg else m
-                        }
-                        current.copy(
-                            messages = msgs,
-                            isGenerating = false,
-                            pendingToolApproval = null,
-                            activeToolStatus = null,
-                            statusMessage = "Ошибка ${activeProvider.displayName}: ${e.message}"
-                        )
-                    }
-                }
-                return@launch
-            }
-
-            // Ветка 2: Локальная модель GGUF (также с самовосстановлением агентного цикла!)
-            var localConsecutiveRecoveries = 0
-            for (step in 1..maxSteps) {
-                if (isLocalCancelled || !isActiveEpoch()) break
-                val formattedPrompt = LlamaBridge.nativeFormatChat(
-                    rolesList.toTypedArray(),
-                    contentsList.toTypedArray()
+            initialHistory.add(
+                ApiChatMessage(
+                    role = "user",
+                    content = finalUserPromptForModel,
+                    imageDataUrls = currentImageDataUrls
                 )
-                val stepBuilder = StringBuilder()
-                val stepsPrefix = buildStepsPrefix(agentSteps)
-
-                val callback = LlamaBridge.TokenCallback { tokenPiece ->
-                    if (!isLocalCancelled && isActiveEpoch()) {
-                        totalTokens++
-                        stepBuilder.append(tokenPiece)
-
-                        for (marker in ThoughtParser.STOP_MARKERS) {
-                            val idx = stepBuilder.indexOf(marker)
-                            if (idx != -1) {
-                                LlamaBridge.stopGeneration()
-                                stepBuilder.setLength(idx)
-                                break
-                            }
-                        }
-
-                        val currentStepClean = ThoughtParser.cleanStopTokens(stepBuilder.toString())
-                        val liveDisplay = stepsPrefix + currentStepClean
-                        val elapsedSec = (System.currentTimeMillis() - startTime) / 1000f
-                        val speed = if (elapsedSec > 0.05f) totalTokens / elapsedSec else 0.0f
-
-                        _uiState.update { current ->
-                            val msgs = current.messages.map { m ->
-                                if (m.id == assistantMsgId) {
-                                    m.copy(text = liveDisplay, tokensPerSec = speed, isStreaming = true)
-                                } else {
-                                    m
-                                }
-                            }
-                            current.copy(
-                                messages = msgs,
-                                totalTokensGenerated = totalTokens,
-                                tokensPerSecond = speed,
-                                generationTimeSeconds = elapsedSec
-                            )
-                        }
-                    }
-                }
-
-                LlamaBridge.nativeGenerate(
-                    formattedPrompt,
-                    2048,
-                    activeTemperature,
-                    activeTopP,
-                    callback
-                )
-
-                if (!isActiveEpoch()) return@launch
-                val stepRaw = ThoughtParser.cleanStopTokens(stepBuilder.toString())
-                finalStepText = stepRaw
-
-                val extraction = if (agentEnabled && !activePlanOnlyMode && !isLocalCancelled) {
-                    AgentTools.extractToolCallsDetailed(stepRaw)
-                } else {
-                    ToolCallExtraction(emptyList())
-                }
-                val toolCalls = extraction.calls
-
-                if (toolCalls.isNotEmpty()) {
-                    val stepReasoning = ThoughtParser.parse(stepRaw, isStreaming = false).thinkingText.orEmpty()
-                    localConsecutiveRecoveries = 0
-                    if (step == maxSteps) break
-
-                    val batch = executeAgentToolCalls(
-                        calls = toolCalls,
-                        confirmMode = activeConfirmMode,
-                        agentSteps = agentSteps,
-                        assistantMsgId = assistantMsgId,
-                        reasoningText = stepReasoning,
-                        isCancelled = { isLocalCancelled || !isActiveEpoch() }
-                    )
-                    if (isLocalCancelled || !isActiveEpoch()) break
-
-                    rolesList.add("assistant")
-                    contentsList.add(AgentTools.buildAssistantTurnForHistory(stepRaw, toolCalls))
-                    rolesList.add("user")
-                    contentsList.add("${batch.observation.take(4000)}\n\nПродолжи задачу или ответь пользователю на русском языке.")
-                    continue
-                }
-
-                if (agentEnabled && !isLocalCancelled && step < maxSteps) {
-                    val parsedStep = ThoughtParser.parse(stepRaw, isStreaming = false)
-                    if (extraction.hadMalformedAttempt && localConsecutiveRecoveries < MAX_CONSECUTIVE_RECOVERIES) {
-                        localConsecutiveRecoveries++
-                        rolesList.add("assistant")
-                        contentsList.add(parsedStep.answerText.take(200).ifBlank { "(некорректный вызов инструмента)" })
-                        rolesList.add("user")
-                        contentsList.add(
-                            "Ошибка формата <tool_call> (${extraction.malformedReason ?: "некорректный JSON"}). " +
-                            "Повтори вызов инструмента в валидном JSON: <tool_call>{\"tool\": \"...\", \"args\": {...}}</tool_call>."
-                        )
-                        _uiState.update { it.copy(statusMessage = "Агент исправляет формат команды...") }
-                        continue
-                    }
-                    if (parsedStep.answerText.isBlank() && localConsecutiveRecoveries < MAX_CONSECUTIVE_RECOVERIES) {
-                        localConsecutiveRecoveries++
-                        rolesList.add("assistant")
-                        contentsList.add("(рассуждение завершено)")
-                        rolesList.add("user")
-                        contentsList.add("Дай итоговый ответ пользователю на русском языке или вызови инструмент через <tool_call>.")
-                        _uiState.update { it.copy(statusMessage = "Агент продолжает после рассуждения...") }
-                        continue
-                    }
-                }
-
-                break
-            }
-
-            if (!isActiveEpoch()) return@launch
-
-            val totalElapsed = (System.currentTimeMillis() - startTime) / 1000f
-            val finalSpeed = if (totalElapsed > 0.05f) totalTokens / totalElapsed else 0.0f
-            val cleanFinalBody = AgentTools.stripToolCallBlocks(finalStepText)
-            val finalText = buildStepsPrefix(agentSteps) + cleanFinalBody
-            val wasCancelled = isLocalCancelled
-
-            val completedMsg = ChatMessage(
-                id = assistantMsgId,
-                role = MessageRole.ASSISTANT,
-                text = finalText,
-                tokensPerSec = finalSpeed,
-                isStreaming = false
             )
-            dbHelper.saveMessage(currentChatId, completedMsg)
-            val refreshedSessions = dbHelper.getAllSessions()
 
-            val fileNote = if (loadedLocalFiles.isNotEmpty()) " (файлы: ${loadedLocalFiles.joinToString()})" else ""
-            val stepsNote = if (agentSteps.isNotEmpty()) " • действий: ${agentSteps.size}" else ""
-            val doneStatus = if (wasCancelled) {
-                "Генерация остановлена пользователем"
-            } else {
-                "Готово. Токенов: $totalTokens (~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
+            val cap = modelClient.capabilities
+            val maxSteps = when {
+                !agentEnabled -> 1
+                openCodeLimits != null -> openCodeLimits.steps ?: Int.MAX_VALUE
+                else -> AgentStepLimit.forContext(cap.contextWindowTokens, cap.reservedOutputTokens)
             }
-
-            _uiState.update { current ->
-                val msgs = current.messages.map { m ->
-                    if (m.id == assistantMsgId) completedMsg else m
+            val session = AgentSession()
+            session.initTodos(initialTodos)
+            val isCancelledCheck: () -> Boolean =
+                { isRemoteCancelled || isLocalCancelled || !isActiveEpoch() }
+            val config = AgentEngineConfig(
+                maxSteps = maxSteps,
+                agentEnabled = agentEnabled,
+                executionMode = activeExecutionMode,
+                supportsNativeToolCalls = cap.supportsNativeToolCalls,
+                supportsLengthContinuation = cap.supportsLengthContinuation,
+                summarizeOnStepLimit = cap.summarizeOnStepLimit,
+                observationMaxChars = cap.observationMaxChars,
+                supportsVision = cap.supportsVision,
+                malformedAnswerPreviewChars = cap.malformedAnswerPreviewChars,
+                notifyObservationStep = cap.notifyObservationStep,
+                malformedStatus = cap.recovery.malformedStatus,
+                blankStatus = cap.recovery.blankStatus,
+                malformedPrompt = cap.recovery.malformed,
+                blankPrompt = cap.recovery.blank,
+                lengthContinuationPrompt = cap.recovery.lengthContinuationPrompt,
+                observationSuffix = cap.recovery.observationSuffix,
+                stepLimitPrompt = cap.recovery.stepLimitPrompt,
+                maxTokens = if (agentEnabled && openCodeLimits == null) {
+                    cap.maxRunTokens
+                } else {
+                    // OpenCode limits each model request, not the whole run.
+                    Int.MAX_VALUE
+                },
+                maxConsecutiveIdenticalCalls = MAX_CONSECUTIVE_IDENTICAL_CALLS,
+                toolTimeoutMs = AGENT_TOOL_TIMEOUT_MS,
+                openCodeLimits = openCodeLimits,
+            )
+            val sink = object : AgentEventSink {
+                override fun onLiveText(
+                    displayText: String,
+                    totalTokens: Int,
+                    elapsedSeconds: Float,
+                    tokensPerSecond: Float
+                ) {
+                    _uiState.update { current ->
+                        val msgs = current.messages.map { m ->
+                            if (m.id == assistantMsgId) {
+                                m.copy(text = displayText, tokensPerSec = tokensPerSecond, isStreaming = true)
+                            } else {
+                                m
+                            }
+                        }
+                        current.copy(
+                            messages = msgs,
+                            totalTokensGenerated = totalTokens,
+                            tokensPerSecond = tokensPerSecond,
+                            generationTimeSeconds = elapsedSeconds
+                        )
+                    }
                 }
-                current.copy(
-                    messages = msgs,
-                    chatSessions = refreshedSessions,
-                    isGenerating = false,
-                    pendingToolApproval = null,
-                    activeToolStatus = null,
-                    statusMessage = doneStatus,
-                    tokensPerSecond = finalSpeed,
-                    generationTimeSeconds = totalElapsed
-                )
-            }
-            updateRamUsage()
 
-            val widgetAnswer = ThoughtParser.parse(finalText, isStreaming = false).answerText.ifBlank { finalText }
-            if (widgetAnswer.isNotBlank()) {
-                LLMWidgetProvider.updateAllWidgets(
-                    getApplication(),
-                    prompt,
-                    widgetAnswer,
-                    "Офлайн GGUF • ${_uiState.value.modelPath}"
-                )
+                override fun onStatus(message: String) {
+                    _uiState.update { it.copy(statusMessage = message) }
+                }
+            }
+            val toolExecutor = object : AgentToolExecutor {
+                // Approval wait is interactive; actual tool calls have their own timeout below.
+                override val timeoutIncludesApproval: Boolean get() = false
+
+                override suspend fun executeBatch(
+                    calls: List<AgentToolCall>,
+                    reasoningText: String,
+                    isCancelled: () -> Boolean,
+                    modelStep: Int,
+                    tokens: Int?
+                ): AgentToolBatchResult {
+                    return executeAgentToolCalls(
+                        session = session,
+                        chatId = currentChatId,
+                        modelClient = modelClient,
+                        skills = activeSkillsSnapshot,
+                        calls = calls,
+                        confirmMode = activeConfirmMode,
+                        assistantMsgId = assistantMsgId,
+                        reasoningText = reasoningText,
+                        isCancelled = isCancelled,
+                        toolTimeoutMs = config.toolTimeoutMs,
+                        modelStep = modelStep,
+                        tokens = tokens,
+                        outputMaxChars = if (config.openCodeLimits != null) Int.MAX_VALUE else null,
+                        openCodeLimits = config.openCodeLimits,
+                    )
+                }
             }
 
-            if (!wasCancelled && isActiveEpoch()) {
-                dispatchNextQueuedFollowUp(currentChatId)
+            try {
+                val result = AgentEngine.run(
+                    session = session,
+                    initialHistory = initialHistory,
+                    modelClient = modelClient,
+                    toolExecutor = toolExecutor,
+                    config = config,
+                    isCancelled = isCancelledCheck,
+                    sink = sink
+                )
+                if (!isActiveEpoch()) return@launch
+
+                val generationSeconds = result.generationTimeSeconds
+                val finalSpeed = if (generationSeconds > 0.05f) {
+                    result.totalTokens / generationSeconds
+                } else {
+                    0.0f
+                }
+                val completedMsg = ChatMessage(
+                    id = assistantMsgId,
+                    role = MessageRole.ASSISTANT,
+                    text = result.finalText,
+                    tokensPerSec = finalSpeed,
+                    isStreaming = false
+                )
+                dbHelper.saveMessage(currentChatId, completedMsg)
+
+                // Persist the model-only compacted history as well. Without this,
+                // the next turn would reload the full visible transcript and undo
+                // compaction. A restored checkpoint is advanced on every turn so
+                // its source ID stays aligned with the latest assistant message.
+                if (openCodeLimits != null && (result.compactionApplied || restoredCompaction != null)) {
+                    val checkpointHistory = session.history().toMutableList()
+                    val finalAnswer = ThoughtParser.parse(result.finalText, isStreaming = false).answerText
+                    if (finalAnswer.isNotBlank()) {
+                        checkpointHistory.add(ApiChatMessage("assistant", finalAnswer))
+                    }
+                    compactionCheckpointStore.save(
+                        chatId = currentChatId,
+                        sourceMessageId = assistantMsgId,
+                        history = checkpointHistory,
+                    )
+                }
+                val refreshedSessions = dbHelper.getAllSessions()
+
+                val fileNote = if (loadedLocalFiles.isNotEmpty()) " (файлы: ${loadedLocalFiles.joinToString()})" else ""
+                val actionsCount = result.steps.count { it.tool != "model" }
+                val stepsNote = if (actionsCount > 0) " • действий: $actionsCount" else ""
+                val doneStatus = if (result.cancelled) {
+                    "Генерация остановлена пользователем"
+                } else {
+                    val reason = when (result.stopReason) {
+                        AgentStopReason.TOKEN_LIMIT -> "Остановлено по лимиту токенов."
+                        AgentStopReason.REPEATED_CALL -> "Остановлено: обнаружен повторяющийся вызов инструмента."
+                        AgentStopReason.STEP_LIMIT -> "Достигнут лимит шагов агента."
+                        null -> "Готово."
+                    }
+                    val tokenPrefix = if (result.tokensAreApproximate) "~" else ""
+                    "$reason Токенов: $tokenPrefix${result.totalTokens} " +
+                        "(~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
+                }
+
+                _uiState.update { current ->
+                    val msgs = current.messages.map { m ->
+                        if (m.id == assistantMsgId) completedMsg else m
+                    }
+                    current.copy(
+                        messages = msgs,
+                        chatSessions = refreshedSessions,
+                        isGenerating = false,
+                        pendingToolApproval = null,
+                        activeToolStatus = null,
+                        statusMessage = doneStatus,
+                        totalTokensGenerated = result.totalTokens,
+                        tokensPerSecond = finalSpeed,
+                        generationTimeSeconds = generationSeconds
+                    )
+                }
+                if (modelClient.capabilities.isLocal) updateRamUsage()
+
+                val widgetAnswer = ThoughtParser.parse(result.finalText, isStreaming = false).answerText.ifBlank { result.finalText }
+                if (widgetAnswer.isNotBlank()) {
+                    LLMWidgetProvider.updateAllWidgets(
+                        getApplication(),
+                        prompt,
+                        widgetAnswer,
+                        if (modelClient.capabilities.isLocal) "Провайдер не выбран" else "${activeProvider.displayName} • $activeRemoteModel"
+                    )
+                }
+
+                if (!result.cancelled && isActiveEpoch()) {
+                    dispatchNextQueuedFollowUp(currentChatId)
+                }
+            } catch (e: Exception) {
+                if (!isActiveEpoch()) return@launch
+                Log.e(TAG, "Ошибка генерации через ${activeProvider.displayName}: ${e.message}")
+                val errText = session.stepsPrefix() +
+                    "⚠️ Ошибка API (${activeProvider.displayName}): ${e.message ?: "Сбой соединения"}"
+                val errorMsg = ChatMessage(
+                    id = assistantMsgId,
+                    role = MessageRole.ASSISTANT,
+                    text = errText,
+                    isStreaming = false
+                )
+                dbHelper.saveMessage(currentChatId, errorMsg)
+                _uiState.update { current ->
+                    val msgs = current.messages.map { m ->
+                        if (m.id == assistantMsgId) errorMsg else m
+                    }
+                    current.copy(
+                        messages = msgs,
+                        isGenerating = false,
+                        pendingToolApproval = null,
+                        activeToolStatus = null,
+                        statusMessage = "Ошибка ${activeProvider.displayName}: ${e.message}"
+                    )
+                }
             }
         }
     }
 
-    private fun buildStepsPrefix(agentSteps: List<AgentStepLog>): String {
-        return ThoughtParser.encodeAgentSteps(agentSteps)
+    /** Выполняет один инструмент с независимым таймаутом и error result для модели. */
+    private suspend fun executeToolWithTimeout(
+        call: AgentToolCall,
+        chatId: String,
+        defaultTimeoutMs: Long,
+        delegateHandler: (suspend (AgentToolCall) -> AgentToolResult)? = null,
+        outputMaxChars: Int? = null,
+    ): AgentToolResult {
+        // Defense in depth at the actual execution boundary. The engine already
+        // gates PLAN, and this also covers a mode change during an active run.
+        if (_uiState.value.executionMode == AgentExecutionMode.PLAN) {
+            return AgentToolResult(
+                tool = call.tool,
+                ok = false,
+                summary = "PLAN: инструмент не выполнен",
+                output = "Режим PLAN запрещает вызовы инструментов; переключитесь в BUILD для выполнения."
+            )
+        }
+        // Termux уже имеет собственный timeout_sec; не обрезаем его раньше
+        // запрошенного моделью времени, а внешний guard ставим с небольшим запасом.
+        val timeoutMs = when {
+            call.tool == "delegate_task" -> maxOf(defaultTimeoutMs, 60_000L)
+            call.tool == "run_termux" && defaultTimeoutMs > 0 -> {
+                val termuxTimeoutMs = call.args.optInt("timeout_sec", 35).coerceIn(5, 180) * 1_000L
+                maxOf(defaultTimeoutMs, termuxTimeoutMs + 5_000L)
+            }
+            else -> defaultTimeoutMs
+        }
+
+        val executed = try {
+            if (timeoutMs > 0) {
+                withTimeoutOrNull(timeoutMs) {
+                    AgentTools.execute(
+                        getApplication(),
+                        call,
+                        chatId = chatId,
+                        delegateHandler = delegateHandler,
+                        outputMaxChars = outputMaxChars,
+                    )
+                }
+            } else {
+                AgentTools.execute(
+                    getApplication(),
+                    call,
+                    chatId = chatId,
+                    delegateHandler = delegateHandler,
+                    outputMaxChars = outputMaxChars,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AgentToolResult(
+                tool = call.tool,
+                ok = false,
+                summary = "Ошибка ${call.tool}: ${e.message}",
+                output = "Ошибка при выполнении ${call.tool}: ${e.message ?: e.javaClass.simpleName}"
+            )
+        }
+
+        return executed ?: AgentToolResult(
+            tool = call.tool,
+            ok = false,
+            summary = "Таймаут ${call.tool}",
+            output = "Инструмент '${call.tool}' не завершился за ${timeoutMs / 1_000} с. " +
+                "Ошибка передана модели как наблюдение; измените команду или уменьшите объём работы."
+        )
     }
 
-    private data class ToolBatchResult(
-        val observation: String,
-        val imageDataUrls: List<String> = emptyList()
-    )
+    /** Expires only app-owned retained output files; chat and tool source files are untouched. */
+    private fun cleanupRetainedToolOutputs(directory: File) {
+        val cutoff = System.currentTimeMillis() - TOOL_OUTPUT_RETENTION_MS
+        directory.listFiles()?.forEach { file ->
+            if (file.isFile && file.name.startsWith("tool_") && file.name.endsWith(".txt") &&
+                file.lastModified() < cutoff
+            ) {
+                file.delete()
+            }
+        }
+    }
+
+    /** Retains oversized V2 output before replacing the inline value with its bounded excerpt. */
+    private fun prepareOpenCodeToolResult(
+        result: AgentToolResult,
+        limits: OpenCodeLimits,
+    ): AgentToolResult {
+        val truncated = OpenCodeLimits.truncateToolOutput(
+            text = result.output,
+            maxLines = limits.toolOutputMaxLines,
+            maxBytes = limits.toolOutputMaxBytes,
+        )
+        if (truncated == result.output) return result
+
+        val outputPath = try {
+            val directory = File(getApplication<Application>().filesDir, "tool-output")
+            cleanupRetainedToolOutputs(directory)
+            if (!directory.isDirectory && !directory.mkdirs()) null
+            else {
+                val file = File(directory, "tool_${UUID.randomUUID()}.txt")
+                file.writeText(result.output)
+                file.absolutePath
+            }
+        } catch (_: Exception) {
+            null
+        }
+        if (outputPath == null) return result.copy(output = truncated)
+        return result.copy(
+            output = OpenCodeLimits.truncateToolOutput(
+                text = result.output,
+                maxLines = limits.toolOutputMaxLines,
+                maxBytes = limits.toolOutputMaxBytes,
+                retentionPath = outputPath,
+            ),
+            outputPath = outputPath,
+        )
+    }
 
     private suspend fun executeAgentToolCalls(
+        session: AgentSession,
+        chatId: String,
+        modelClient: ModelClient,
+        skills: List<AgentSkill>,
         calls: List<AgentToolCall>,
         confirmMode: AgentConfirmationMode,
-        agentSteps: MutableList<AgentStepLog>,
         assistantMsgId: String,
         reasoningText: String,
-        isCancelled: () -> Boolean
-    ): ToolBatchResult {
+        isCancelled: () -> Boolean,
+        toolTimeoutMs: Long,
+        modelStep: Int,
+        tokens: Int?,
+        outputMaxChars: Int? = null,
+        openCodeLimits: OpenCodeLimits? = null,
+    ): AgentToolBatchResult {
         val observations = StringBuilder()
         val capturedImages = mutableListOf<String>()
-
-        for (call in calls) {
-            if (isCancelled()) break
-
-            val argsDisplay = AgentTools.formatArgsForDisplay(call).take(2000)
-
-            if (AgentTools.needsConfirmation(call, confirmMode)) {
-                val approval = AgentTools.buildApprovalPrompt(call)
-                val deferred = CompletableDeferred<Boolean>()
-                pendingApprovalDeferred = deferred
-                _uiState.update {
-                    it.copy(
-                        pendingToolApproval = approval,
-                        activeToolStatus = "⏳ Ожидание подтверждения: ${approval.title}",
-                        statusMessage = "Подтвердите действие агента в чате"
-                    )
+        val delegateHandler: suspend (AgentToolCall) -> AgentToolResult = { call ->
+            SubagentRunner.run(
+                context = getApplication(),
+                modelClient = modelClient,
+                task = call.args.optString("task"),
+                skillId = call.args.optString("skill_id"),
+                contextPreview = call.args.optString("context"),
+                skills = skills,
+                chatId = chatId,
+                isCancelled = {
+                    isCancelled() || _uiState.value.executionMode == AgentExecutionMode.PLAN
                 }
-
-                val approved = deferred.await()
-                pendingApprovalDeferred = null
-                _uiState.update { it.copy(pendingToolApproval = null) }
-
-                if (!approved || isCancelled()) {
-                    val shortTarget = approval.targetDisplay.lineSequence().firstOrNull()?.take(56) ?: ""
-                    agentSteps.add(
-                        AgentStepLog(
-                            index = agentSteps.size + 1,
-                            tool = call.tool,
-                            status = "denied",
-                            summary = "Отклонено: ${approval.title} ($shortTarget)",
-                            argsPreview = argsDisplay,
-                            output = "Операция отклонена пользователем.",
-                            durationMs = 0L,
-                            reasoning = reasoningText
-                        )
-                    )
-                    updateAssistantStepsPreview(assistantMsgId, agentSteps)
-                    observations.append("<tool_result tool=\"${call.tool}\" status=\"denied\">\n")
-                    observations.append("[Отклонено пользователем] Пользователь запретил выполнять операцию '${approval.title}' для '$shortTarget'.")
-                    observations.append("\n</tool_result>\n")
-                    continue
-                }
-            }
-
-            val isBrowserTool = call.tool.startsWith("browser_")
-            _uiState.update {
-                it.copy(
-                    activeToolStatus = if (isBrowserTool) "🌐 Браузер: ${call.tool}..." else "⚙️ Выполняется: ${call.tool}...",
-                    statusMessage = if (isBrowserTool) "Агент работает в браузере (${call.tool})..." else "Агент выполняет ${call.tool}..."
-                )
-            }
-
-            val t0 = System.currentTimeMillis()
-            val res = AgentTools.execute(getApplication(), call)
-            val elapsedMs = System.currentTimeMillis() - t0
-
-            if (!res.imageDataUrl.isNullOrBlank()) {
-                capturedImages.add(res.imageDataUrl)
-            }
-
-            agentSteps.add(
-                AgentStepLog(
-                    index = agentSteps.size + 1,
-                    tool = call.tool,
-                    status = if (res.ok) "ok" else "error",
-                    summary = res.summary,
-                    argsPreview = argsDisplay,
-                    output = res.output.take(4000),
-                    durationMs = elapsedMs,
-                    reasoning = reasoningText
-                )
             )
-            updateAssistantStepsPreview(assistantMsgId, agentSteps)
-
-            observations.append("<tool_result tool=\"${call.tool}\" status=\"${if (res.ok) "ok" else "error"}\">\n")
-            observations.append(res.output)
-            observations.append("\n</tool_result>\n")
         }
 
-        _uiState.update { it.copy(activeToolStatus = null) }
-        return ToolBatchResult(observations.toString().trim(), capturedImages)
+        try {
+            for (call in calls) {
+                if (isCancelled()) break
+                session.addToolCall(call)
+
+                val argsDisplay = AgentTools.formatArgsForDisplay(call).take(2000)
+
+                if (AgentTools.needsConfirmation(call, confirmMode)) {
+                    val approval = AgentTools.buildApprovalPrompt(call)
+                    // rawJson содержит разный envelope у native/text parsers; args + tool дают
+                    // один identity для одинакового вызова в обоих протоколах.
+                    val argsJson = call.args.toString()
+                    val hasGrant = (approval.canGrantSession || approval.canGrantFolder) &&
+                        permissionGate.isAllowed(
+                            chatId = chatId,
+                            tool = call.tool,
+                            argsJson = argsJson,
+                            folderPath = approval.folderPath
+                        )
+
+                    if (!hasGrant) {
+                        val deferred = CompletableDeferred<ToolApprovalDecision>()
+                        pendingApprovalDeferred = deferred
+                        _uiState.update {
+                            it.copy(
+                                pendingToolApproval = approval,
+                                activeToolStatus = "⏳ Ожидание подтверждения: ${approval.title}",
+                                statusMessage = "Подтвердите действие агента в чате"
+                            )
+                        }
+
+                        val decision = deferred.await()
+                        pendingApprovalDeferred = null
+                        _uiState.update { it.copy(pendingToolApproval = null) }
+
+                        val approved = when (decision) {
+                            ToolApprovalDecision.APPROVE_ONCE -> true
+                            ToolApprovalDecision.APPROVE_SESSION -> {
+                                val allowed = approval.canGrantSession && !isCancelled()
+                                if (allowed) {
+                                    permissionGate.grantSession(chatId, call.tool, argsJson)
+                                }
+                                allowed
+                            }
+                            ToolApprovalDecision.APPROVE_FOLDER -> {
+                                val allowed = approval.canGrantFolder &&
+                                    approval.folderPath.isNotBlank() && !isCancelled()
+                                if (allowed) {
+                                    permissionGate.grantFolder(chatId, call.tool, approval.folderPath)
+                                }
+                                allowed
+                            }
+                            ToolApprovalDecision.DENY -> false
+                        }
+
+                        if (!approved || isCancelled()) {
+                            val shortTarget = approval.targetDisplay.lineSequence().firstOrNull()?.take(56) ?: ""
+                            session.addStep(
+                                AgentStepLog(
+                                    index = session.steps().size + 1,
+                                    tool = call.tool,
+                                    status = "denied",
+                                    summary = "Отклонено: ${approval.title} ($shortTarget)",
+                                    argsPreview = argsDisplay,
+                                    output = "Операция отклонена пользователем.",
+                                    durationMs = 0L,
+                                    reasoning = reasoningText,
+                                    tokens = tokens,
+                                    modelStep = modelStep,
+                                    tokensAreApproximate = session.tokensAreApproximate
+                                )
+                            )
+                            session.addToolResult(
+                                AgentToolResult(
+                                    tool = call.tool,
+                                    ok = false,
+                                    summary = "Отклонено: ${approval.title}",
+                                    output = "Операция отклонена пользователем."
+                                )
+                            )
+                            updateAssistantStepsPreview(assistantMsgId, session)
+                            observations.append("<tool_result tool=\"${call.tool}\" status=\"denied\">\n")
+                            observations.append("[Отклонено пользователем] Пользователь запретил выполнять операцию '${approval.title}' для '$shortTarget'.")
+                            observations.append("\n</tool_result>\n")
+                            continue
+                        }
+                    }
+                }
+
+                val isBrowserTool = call.tool.startsWith("browser_")
+                _uiState.update {
+                    it.copy(
+                        activeToolStatus = if (isBrowserTool) "🌐 Браузер: ${call.tool}..." else "⚙️ Выполняется: ${call.tool}...",
+                        statusMessage = if (isBrowserTool) "Агент работает в браузере (${call.tool})..." else "Агент выполняет ${call.tool}..."
+                    )
+                }
+
+                val t0 = System.currentTimeMillis()
+                val rawResult = executeToolWithTimeout(
+                    call = call,
+                    chatId = chatId,
+                    defaultTimeoutMs = toolTimeoutMs,
+                    delegateHandler = delegateHandler,
+                    outputMaxChars = outputMaxChars,
+                )
+                val elapsedMs = System.currentTimeMillis() - t0
+                val res = openCodeLimits?.let {
+                    prepareOpenCodeToolResult(rawResult, it)
+                } ?: rawResult
+                session.addToolResult(res)
+                if (call.tool == "todo_write" && res.ok) {
+                    // Следующий модельный шаг и TodoSheet получают один актуальный snapshot.
+                    val updatedTodos = dbHelper.getTodos(chatId)
+                    session.setTodos(updatedTodos)
+                    if (_uiState.value.currentChatId == chatId) {
+                        _uiState.update { it.copy(todos = updatedTodos) }
+                    }
+                }
+
+                if (!res.imageDataUrl.isNullOrBlank()) {
+                    capturedImages.add(res.imageDataUrl)
+                }
+
+                session.addStep(
+                    AgentStepLog(
+                        index = session.steps().size + 1,
+                        tool = call.tool,
+                        status = if (res.ok) "ok" else "error",
+                        summary = res.summary,
+                        argsPreview = argsDisplay,
+                        output = if (openCodeLimits != null) {
+                            OpenCodeLimits.utf8Prefix(
+                                res.output,
+                                openCodeLimits.toolOutputMaxBytes,
+                            )
+                        } else {
+                            res.output.take(4_000)
+                        },
+                        durationMs = elapsedMs,
+                        reasoning = reasoningText,
+                        tokens = tokens,
+                        modelStep = modelStep,
+                        tokensAreApproximate = session.tokensAreApproximate
+                    )
+                )
+                updateAssistantStepsPreview(assistantMsgId, session)
+
+                observations.append("<tool_result tool=\"${call.tool}\" status=\"${if (res.ok) "ok" else "error"}\">\n")
+                observations.append(res.output)
+                observations.append("\n</tool_result>\n")
+            }
+
+            return AgentToolBatchResult(observations.toString().trim(), capturedImages)
+        } finally {
+            _uiState.update { it.copy(activeToolStatus = null) }
+        }
     }
 
-    private fun updateAssistantStepsPreview(assistantMsgId: String, agentSteps: List<AgentStepLog>) {
-        val prefix = buildStepsPrefix(agentSteps)
+    private fun updateAssistantStepsPreview(assistantMsgId: String, session: AgentSession) {
+        val prefix = session.stepsPrefix()
         _uiState.update { current ->
             val msgs = current.messages.map { m ->
                 if (m.id == assistantMsgId) m.copy(text = prefix, isStreaming = true) else m
@@ -2445,8 +2851,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         generationJob = null
         isRemoteCancelled = true
         isLocalCancelled = true
-        LlamaBridge.nativeStop()
-        pendingApprovalDeferred?.complete(false)
+        pendingApprovalDeferred?.complete(ToolApprovalDecision.DENY)
         pendingApprovalDeferred = null
         TermuxBridge.cancelAllPending()
 
@@ -2458,6 +2863,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
         if (chatId.isNotBlank()) {
             dbHelper.replaceChatMessages(chatId, remaining)
+            compactionCheckpointStore.clear(chatId)
             if (remaining.isEmpty()) {
                 dbHelper.updateSessionTitle(chatId, "Новый чат")
             }
@@ -2497,12 +2903,14 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val currentId = _uiState.value.currentChatId
         if (currentId.isNotBlank()) {
             dbHelper.deleteSession(currentId)
+            compactionCheckpointStore.clear(currentId)
             dbHelper.createSession(currentId, "Новый чат")
             val refreshed = dbHelper.getAllSessions()
             _uiState.update {
                 it.copy(
                     chatSessions = refreshed,
                     messages = emptyList(),
+                    todos = emptyList(),
                     queuedFollowUps = emptyList(),
                     statusMessage = if (it.isReadyToChat) "Диалог очищен" else buildIdleStatus(it)
                 )
@@ -2511,6 +2919,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     messages = emptyList(),
+                    todos = emptyList(),
                     queuedFollowUps = emptyList(),
                     statusMessage = if (it.isReadyToChat) "Диалог очищен" else buildIdleStatus(it)
                 )
@@ -2548,13 +2957,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         generationEpoch.incrementAndGet()
         generationJob?.cancel()
         generationJob = null
-        if (_uiState.value.providerType == LLMProviderType.LOCAL_GGUF) {
-            isLocalCancelled = true
-            LlamaBridge.nativeStop()
-        } else {
-            isRemoteCancelled = true
-        }
-        pendingApprovalDeferred?.complete(false)
+        isRemoteCancelled = true
+        isLocalCancelled = true
+        pendingApprovalDeferred?.complete(ToolApprovalDecision.DENY)
         pendingApprovalDeferred = null
         TermuxBridge.cancelAllPending()
 
@@ -2582,32 +2987,21 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun unloadModel() {
-        if (_uiState.value.isGenerating && _uiState.value.providerType == LLMProviderType.LOCAL_GGUF) {
-            stopGeneration()
-        }
-        LlamaBridge.isModelLoaded = false
-        LlamaBridge.nativeUnload()
-        openPfd?.close()
-        openPfd = null
-
-        val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putBoolean(PREF_AUTO_LOAD_ENABLED, false).apply()
-
+        // Kept for source compatibility. Stage C never calls native unload or
+        // changes the saved GGUF preferences.
+        if (_uiState.value.isGenerating) stopGeneration()
         _uiState.update {
             it.copy(
                 isModelLoaded = false,
                 isLoadingModel = false,
                 modelPath = "",
-                statusMessage = if (it.providerType == LLMProviderType.LOCAL_GGUF) {
-                    "Модель выгружена из памяти"
-                } else {
-                    buildIdleStatus(it)
-                },
+                localModelInfo = null,
+                localModelErrorCode = "",
                 tokensPerSecond = 0.0f,
-                allocatedRamMb = 0
+                allocatedRamMb = 0,
+                statusMessage = buildIdleStatus(it)
             )
         }
-        updateRamUsage()
     }
 
     private fun updateRamUsage() {

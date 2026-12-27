@@ -13,6 +13,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -31,6 +32,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -40,6 +42,9 @@ import androidx.lifecycle.lifecycleScope
 import com.klischa.llmnotes.api.ApiChatMessage
 import com.klischa.llmnotes.api.LLMProviderType
 import com.klischa.llmnotes.api.OpenCodeClient
+import com.klischa.llmnotes.api.migrateProviderSelection
+import com.klischa.llmnotes.api.providerChoices
+import com.klischa.llmnotes.web.DeepSeekWebController
 import com.klischa.llmnotes.security.SecureKeyStore
 import com.klischa.llmnotes.ui.LLMNotesTheme
 import kotlinx.coroutines.Dispatchers
@@ -127,26 +132,40 @@ fun QuickPromptDialogContent(
 
     var inputText by remember { mutableStateOf("") }
     var responseText by remember { mutableStateOf("") }
+    var responseReasoning by remember { mutableStateOf<String?>(null) }
+    var isReasoningExpanded by remember { mutableStateOf(false) }
+    var isReasoningStreaming by remember { mutableStateOf(false) }
     var isGenerating by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("") }
     var currentJob by remember { mutableStateOf<Job?>(null) }
     val cancelRequested = remember { AtomicBoolean(false) }
 
-    // Чтение настроек провайдера из SharedPreferences и зашифрованного SecureKeyStore
+    // Read the same cloud-only migration policy as the main ViewModel. Quick
+    // Prompt never falls back to OpenRouter or touches a saved GGUF path.
     val prefs = remember { context.getSharedPreferences("llm_app_prefs", Context.MODE_PRIVATE) }
-    val providerStr = prefs.getString("provider_type", LLMProviderType.OPENROUTER.name)
-    val provider = try {
-        LLMProviderType.valueOf(providerStr ?: "")
-            .takeUnless { it == LLMProviderType.LOCAL_GGUF }
-            ?: LLMProviderType.OPENROUTER
-    } catch (_: Exception) {
-        LLMProviderType.OPENROUTER
-    }
+    val providerStr = prefs.getString("provider_type", null)
     val customBaseUrl = prefs.getString("custom_openai_base_url", "") ?: ""
     val thinkingEnabled = prefs.getBoolean("thinking_enabled", true)
-
-    val modelName = when (provider) {
-        LLMProviderType.LOCAL_GGUF -> prefs.getString("last_model_name", "Офлайн GGUF") ?: "Офлайн GGUF"
+    val keyMasks = SecureKeyStore.getAllKeyMasks(context)
+    val configuredCloudProviders = providerChoices().filter { candidate ->
+        when (candidate) {
+            LLMProviderType.CUSTOM_OPENAI -> customBaseUrl.isNotBlank()
+            LLMProviderType.DEEPSEEK_WEB -> runCatching {
+                DeepSeekWebController(context.applicationContext).isLoggedIn()
+            }.getOrDefault(false)
+            else -> keyMasks[candidate].orEmpty().isNotEmpty()
+        }
+    }
+    val migratedProvider = migrateProviderSelection(
+        saved = providerStr,
+        lastCloudProvider = prefs.getString("last_cloud_provider_type", null),
+        configuredCloudProviders = configuredCloudProviders
+    )
+    val providerSelected = migratedProvider != null
+    val provider = migratedProvider ?: LLMProviderType.OPENROUTER
+    val modelName = if (!providerSelected) {
+        ""
+    } else when (provider) {
         LLMProviderType.DEEPSEEK -> prefs.getString("deepseek_model", null)
             ?: prefs.getString("model_${provider.name}", OpenCodeClient.getDefaultModel(provider))
             ?: OpenCodeClient.getDefaultModel(provider)
@@ -166,16 +185,16 @@ fun QuickPromptDialogContent(
             ?: OpenCodeClient.getDefaultModel(provider)
     }
 
-    val hasSavedKey = remember(provider) { SecureKeyStore.hasKey(context, provider) }
+    val hasSavedKey = remember(provider, providerSelected) {
+        providerSelected && SecureKeyStore.hasKey(context, provider)
+    }
 
     val stopCurrentGeneration = {
         cancelRequested.set(true)
-        if (provider == LLMProviderType.LOCAL_GGUF) {
-            LlamaBridge.stopGeneration()
-        }
         currentJob?.cancel()
         currentJob = null
         isGenerating = false
+        isReasoningStreaming = false
         statusText = "Остановлено"
     }
 
@@ -183,9 +202,6 @@ fun QuickPromptDialogContent(
         onDispose {
             if (isGenerating) {
                 cancelRequested.set(true)
-                if (provider == LLMProviderType.LOCAL_GGUF) {
-                    LlamaBridge.stopGeneration()
-                }
                 currentJob?.cancel()
             }
         }
@@ -238,7 +254,7 @@ fun QuickPromptDialogContent(
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                             )
                             Text(
-                                text = "${provider.displayName} • $modelName",
+                                text = if (providerSelected) "${provider.displayName} • $modelName" else "Провайдер не выбран",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 maxLines = 1
@@ -253,6 +269,22 @@ fun QuickPromptDialogContent(
                         modifier = Modifier.size(32.dp)
                     ) {
                         Icon(Icons.Default.Close, contentDescription = "Закрыть")
+                    }
+                }
+
+                if (!providerSelected) {
+                    Text(
+                        text = "Выберите облачный провайдер в основном приложении. Локальная модель не используется.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    TextButton(onClick = {
+                        // This is an event handler, not a composition side effect.
+                        // MainActivity owns the actual provider migration and picker.
+                        prefs.edit().putBoolean("provider_picker_requested", true).apply()
+                        onOpenFullApp(inputText)
+                    }) {
+                        Text("Открыть выбор провайдера")
                     }
                 }
 
@@ -381,7 +413,11 @@ fun QuickPromptDialogContent(
                             Toast.makeText(context, "Укажите Base URL для Custom API в настройках приложения", Toast.LENGTH_LONG).show()
                             return@Button
                         }
-                        if (provider != LLMProviderType.LOCAL_GGUF && provider.requiresApiKey && !hasSavedKey) {
+                        if (!providerSelected) {
+                            Toast.makeText(context, "Выберите облачный провайдер в основном приложении", Toast.LENGTH_LONG).show()
+                            return@Button
+                        }
+                        if (provider.requiresApiKey && !hasSavedKey) {
                             Toast.makeText(context, "Укажите API-ключ для ${provider.displayName} в настройках приложения", Toast.LENGTH_LONG).show()
                             return@Button
                         }
@@ -396,6 +432,9 @@ fun QuickPromptDialogContent(
                         cancelRequested.set(false)
                         isGenerating = true
                         responseText = ""
+                        responseReasoning = null
+                        isReasoningExpanded = false
+                        isReasoningStreaming = false
                         statusText = "Генерация ответа..."
 
                         currentJob = coroutineScope.launch(Dispatchers.IO) {
@@ -438,7 +477,7 @@ fun QuickPromptDialogContent(
                                 val responseBuilder = StringBuilder()
                                 var didRunInference = false
 
-                                if (provider != LLMProviderType.LOCAL_GGUF) {
+                                if (providerSelected) {
                                     didRunInference = true
                                     val decryptedKey = SecureKeyStore.getKey(context, provider)
                                     val messages = listOf(
@@ -456,69 +495,40 @@ fun QuickPromptDialogContent(
                                             responseBuilder.append(token)
                                             val cur = ThoughtParser.cleanStopTokens(responseBuilder.toString())
                                             val parsed = ThoughtParser.parse(cur, isStreaming = true)
-                                            val preview = if (parsed.answerText.isNotBlank()) {
-                                                parsed.answerText
-                                            } else if (thinkingEnabled && (parsed.isStillThinking || parsed.thinkingText != null)) {
-                                                "💭 Размышляет..."
-                                            } else {
-                                                cur
-                                            }
                                             coroutineScope.launch(Dispatchers.Main) {
-                                                responseText = preview
+                                                responseText = parsed.answerText
+                                                responseReasoning = parsed.thinkingText
+                                                isReasoningStreaming = parsed.isStillThinking
                                             }
                                         },
                                         isCancelled = { cancelRequested.get() }
                                     )
                                 } else {
-                                    if (LlamaBridge.isModelLoaded) {
-                                        didRunInference = true
-                                        val formatted = LlamaBridge.nativeFormatChat(
-                                            arrayOf("system", "user"),
-                                            arrayOf(systemContext, finalPrompt)
-                                        )
-                                        val callback = LlamaBridge.TokenCallback { token ->
-                                            responseBuilder.append(token)
-                                            for (marker in ThoughtParser.STOP_MARKERS) {
-                                                val idx = responseBuilder.indexOf(marker)
-                                                if (idx != -1) {
-                                                    LlamaBridge.stopGeneration()
-                                                    responseBuilder.setLength(idx)
-                                                    break
-                                                }
-                                            }
-                                            val cur = ThoughtParser.cleanStopTokens(responseBuilder.toString())
-                                            val parsed = ThoughtParser.parse(cur, isStreaming = true)
-                                            val preview = if (parsed.answerText.isNotBlank()) parsed.answerText else "💭 Размышляет..."
-                                            coroutineScope.launch(Dispatchers.Main) {
-                                                responseText = preview
-                                            }
-                                        }
-                                        LlamaBridge.nativeGenerate(
-                                            formatted,
-                                            1024,
-                                            0.6f,
-                                            0.9f,
-                                            callback
-                                        )
-                                    } else {
-                                        withContext(Dispatchers.Main) {
-                                            isGenerating = false
-                                            statusText = "Модель не загружена"
-                                            responseText = "⚠️ Локальная модель GGUF не загружена в память.\nОткройте приложение LLM и выберите модель GGUF, либо переключитесь на облачные провайдеры (DeepSeek / Groq / OpenRouter)."
-                                        }
+                                    withContext(Dispatchers.Main) {
+                                        isGenerating = false
+                                        statusText = "Выберите облачный провайдер"
                                     }
                                 }
 
                                 if (didRunInference) {
                                     val cleaned = ThoughtParser.cleanStopTokens(responseBuilder.toString())
                                     val parsedFinal = ThoughtParser.parse(cleaned, isStreaming = false)
-                                    val finalResp = parsedFinal.answerText.ifBlank { parsedFinal.thinkingText ?: cleaned }
+                                    // Widget behavior remains unchanged; the dialog separates
+                                    // the visible answer from the collapsible reasoning block.
+                                    val finalResp = parsedFinal.answerText.ifBlank {
+                                        parsedFinal.thinkingText ?: cleaned
+                                    }
+                                    val finalAnswer = parsedFinal.answerText.ifBlank {
+                                        if (parsedFinal.thinkingText == null) cleaned else ""
+                                    }
                                     val wasCancelled = cancelRequested.get()
 
                                     withContext(Dispatchers.Main) {
                                         isGenerating = false
-                                        if (finalResp.isNotBlank()) {
-                                            responseText = finalResp
+                                        isReasoningStreaming = false
+                                        responseReasoning = parsedFinal.thinkingText
+                                        if (finalAnswer.isNotBlank()) {
+                                            responseText = finalAnswer
                                         }
                                         statusText = if (wasCancelled) "Остановлено" else "Готово"
                                         if (finalResp.isNotBlank()) {
@@ -563,6 +573,63 @@ fun QuickPromptDialogContent(
                         Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Отправить")
+                    }
+                }
+
+                // Размышления не скрываются настройкой Thinking и сворачиваются отдельно от ответа.
+                val reasoning = responseReasoning
+                if (reasoning != null) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Column {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { isReasoningExpanded = !isReasoningExpanded }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = if (isReasoningStreaming) "💭 Размышление..." else "💭 Рассуждения",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    if (isReasoningStreaming) {
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(12.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = if (isReasoningExpanded) "Свернуть ▲" else "Раскрыть ▼",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            if (isReasoningExpanded) {
+                                SelectionContainer {
+                                    Text(
+                                        text = reasoning,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                        style = MaterialTheme.typography.bodySmall.copy(fontStyle = FontStyle.Italic),
+                                        lineHeight = 18.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                            }
+                        }
                     }
                 }
 
