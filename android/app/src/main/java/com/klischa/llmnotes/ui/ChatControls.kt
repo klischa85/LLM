@@ -112,59 +112,16 @@ fun DeviceStatusStrip(uiState: UiState) {
 fun QuickControlsBar(
     uiState: UiState,
     browserState: BrowserUiState,
-    onToggleThinking: () -> Unit,
-    onToggleExecutionMode: () -> Unit,
-    onOpenSkills: () -> Unit,
     onOpenBrowser: () -> Unit,
-    onOpenProviders: () -> Unit,
     onOpenAgent: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
             .padding(horizontal = 12.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // 1-клик переключатель режима размышления (Вкл / Выкл)
-        FilterChip(
-            selected = uiState.thinkingEnabled,
-            onClick = onToggleThinking,
-            label = {
-                Text(
-                    text = if (uiState.thinkingEnabled) "💭 Размышления: Вкл" else "⚡ Размышления: Выкл",
-                    fontSize = 11.sp
-                )
-            }
-        )
-
-        // PLAN is a planning-only mode, not a read-only tool session.
-        val planSelected = uiState.executionMode == AgentExecutionMode.PLAN
-        FilterChip(
-            selected = planSelected,
-            onClick = onToggleExecutionMode,
-            label = {
-                Text(
-                    text = if (planSelected) "📝 Plan: без инструментов" else "⚡ Build: выполнять",
-                    fontSize = 11.sp
-                )
-            }
-        )
-
-        // 1-клик открытие каталога и управления скиллами (Skills)
-        FilterChip(
-            selected = uiState.activeSkillsCount > 0,
-            onClick = onOpenSkills,
-            label = {
-                val badge = if (uiState.activeSkillsCount > 0) " (${uiState.activeSkillsCount})" else ""
-                Text(
-                    text = "🧩 Скиллы$badge",
-                    fontSize = 11.sp
-                )
-            }
-        )
-
         // Встроенный интерактивный браузер агента
         FilterChip(
             selected = browserState.hasLoadedPage || !browserState.agentActionLabel.isNullOrBlank(),
@@ -181,19 +138,7 @@ fun QuickControlsBar(
             }
         )
 
-        // Быстрый доступ к выбору API-провайдера
-        FilterChip(
-            selected = uiState.providerSelected,
-            onClick = onOpenProviders,
-            label = {
-                Text(
-                    text = if (uiState.providerSelected) uiState.providerType.chipLabel else "Выбрать провайдер",
-                    fontSize = 11.sp
-                )
-            }
-        )
-
-        // Индикатор режима агента
+        // Переключатель режима агента
         FilterChip(
             selected = uiState.agentModeEnabled,
             onClick = onOpenAgent,

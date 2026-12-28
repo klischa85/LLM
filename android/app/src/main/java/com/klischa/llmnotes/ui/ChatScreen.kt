@@ -141,7 +141,6 @@ fun ChatScreen(
             ModalDrawerSheet(
                 modifier = Modifier.width(310.dp)
             ) {
-                // Заголовок боковой шторки
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -150,111 +149,127 @@ fun ChatScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "История диалогов",
+                        text = "Меню",
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                     )
-                    IconButton(
-                        onClick = {
-                            viewModel.createNewChat()
-                            coroutineScope.launch { drawerState.close() }
-                        }
-                    ) {
+                    IconButton(onClick = { viewModel.createNewChat(); coroutineScope.launch { drawerState.close() } }) {
                         Icon(Icons.Default.Add, contentDescription = "Новый диалог")
                     }
                 }
 
                 HorizontalDivider()
 
-                // Поиск по названию диалогов
-                OutlinedTextField(
-                    value = chatSearchQuery,
-                    onValueChange = { chatSearchQuery = it },
-                    placeholder = { Text("Поиск диалога...", fontSize = 12.sp) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    singleLine = true
-                )
+                // Выпадающий список открытых чатов
+                var chatsExpanded by remember { mutableStateOf(false) }
+                val currentChatTitle = uiState.chatSessions
+                    .find { it.id == uiState.currentChatId }?.title ?: "Новый диалог"
 
-                // Список диалогов
-                val filteredSessions = if (chatSearchQuery.isBlank()) {
-                    uiState.chatSessions
-                } else {
-                    uiState.chatSessions.filter { it.title.contains(chatSearchQuery, ignoreCase = true) }
-                }
-
-                val sessionDateFormat = remember { SimpleDateFormat("d MMM, HH:mm", Locale.getDefault()) }
-
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .padding(horizontal = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    items(filteredSessions, key = { it.id }) { session ->
-                        val isSelected = session.id == uiState.currentChatId
-                        val timeStr = sessionDateFormat.format(Date(session.updatedAt))
-
-                        NavigationDrawerItem(
-                            label = {
-                                Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                                    Text(
-                                        text = session.title,
-                                        maxLines = 1,
-                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                        style = MaterialTheme.typography.bodyMedium.copy(
-                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    OutlinedButton(
+                        onClick = { chatsExpanded = true },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            text = "💬  $currentChatTitle",
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(text = "▾")
+                    }
+                    DropdownMenu(
+                        expanded = chatsExpanded,
+                        onDismissRequest = { chatsExpanded = false }
+                    ) {
+                        val sessionDateFormat = remember { SimpleDateFormat("d MMM, HH:mm", Locale.getDefault()) }
+                        uiState.chatSessions.forEach { session ->
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(
+                                            text = session.title,
+                                            maxLines = 1,
+                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                            fontWeight = if (session.id == uiState.currentChatId) FontWeight.Bold else FontWeight.Normal
                                         )
-                                    )
-                                    Text(
-                                        text = timeStr,
-                                        fontSize = 11.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
-                                    )
+                                        Text(
+                                            text = sessionDateFormat.format(Date(session.updatedAt)),
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    chatsExpanded = false
+                                    viewModel.selectChat(session.id)
+                                    coroutineScope.launch { drawerState.close() }
+                                },
+                                trailingIcon = {
+                                    IconButton(
+                                        onClick = { viewModel.deleteChat(session.id) },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = "Удалить диалог",
+                                            tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
                                 }
-                            },
-                            selected = isSelected,
-                            onClick = {
-                                viewModel.selectChat(session.id)
-                                coroutineScope.launch { drawerState.close() }
-                            },
-                            badge = {
-                                IconButton(
-                                    onClick = { viewModel.deleteChat(session.id) },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Delete,
-                                        contentDescription = "Удалить диалог",
-                                        tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f),
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            },
-                            modifier = Modifier.padding(vertical = 2.dp),
-                            colors = NavigationDrawerItemDefaults.colors(
-                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
                             )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("➕ Новый диалог") },
+                            onClick = {
+                                chatsExpanded = false
+                                viewModel.createNewChat()
+                                coroutineScope.launch { drawerState.close() }
+                            }
                         )
                     }
                 }
 
-                // Кнопка создания нового диалога внизу шторки
-                Button(
-                    onClick = {
-                        viewModel.createNewChat()
-                        coroutineScope.launch { drawerState.close() }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Новый диалог")
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                NavigationDrawerItem(
+                    label = { Text("Провайдер и модель") },
+                    selected = false,
+                    icon = { Text("⚙️", fontSize = 16.sp) },
+                    onClick = { coroutineScope.launch { drawerState.close() }; viewModel.setProviderDialogVisible(true) }
+                )
+                NavigationDrawerItem(
+                    label = { Text("Режим агента") },
+                    selected = false,
+                    icon = { Text("🤖", fontSize = 16.sp) },
+                    onClick = { coroutineScope.launch { drawerState.close() }; viewModel.setAgentDialogVisible(true) }
+                )
+                NavigationDrawerItem(
+                    label = { Text("Скиллы") },
+                    selected = false,
+                    icon = { Text("🧩", fontSize = 16.sp) },
+                    onClick = { coroutineScope.launch { drawerState.close() }; viewModel.setSkillsDialogVisible(true) }
+                )
+                NavigationDrawerItem(
+                    label = { Text("Системный промпт") },
+                    selected = false,
+                    icon = { Text("✏️", fontSize = 16.sp) },
+                    onClick = { coroutineScope.launch { drawerState.close() }; viewModel.toggleSystemPromptExpanded() }
+                )
+                NavigationDrawerItem(
+                    label = { Text("Задачи чата") },
+                    selected = false,
+                    icon = { Text("✅", fontSize = 16.sp) },
+                    onClick = { coroutineScope.launch { drawerState.close() }; viewModel.setTodoSheetVisible(true) }
+                )
+                if (uiState.messages.isNotEmpty()) {
+                    NavigationDrawerItem(
+                        label = { Text("Очистить чат") },
+                        selected = false,
+                        icon = { Text("🗑", fontSize = 16.sp) },
+                        onClick = { coroutineScope.launch { drawerState.close() }; viewModel.clearChat() }
+                    )
                 }
             }
         }
@@ -290,60 +305,7 @@ fun ChatScreen(
                             )
                         }
                     },
-                    actions = {
-                        IconButton(onClick = { viewModel.setTodoSheetVisible(true) }) {
-                            Text(text = "✅", fontSize = 16.sp)
-                        }
-
-                        // Настройки режима агента (файлы на телефоне и Termux)
-                        IconButton(onClick = { viewModel.setAgentDialogVisible(true) }) {
-                            Surface(
-                                shape = CircleShape,
-                                color = if (uiState.agentModeEnabled) {
-                                    MaterialTheme.colorScheme.primaryContainer
-                                } else {
-                                    Color.Transparent
-                                },
-                                modifier = Modifier.size(32.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = "🤖",
-                                        fontSize = 16.sp
-                                    )
-                                }
-                            }
-                        }
-
-                        // Выбор облачного провайдера
-                        IconButton(onClick = { viewModel.setProviderDialogVisible(true) }) {
-                            Icon(
-                                imageVector = Icons.Default.Settings,
-                                contentDescription = "Провайдер LLM",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        }
-
-                        // Кнопка настройки системного промпта
-                        IconButton(onClick = { viewModel.toggleSystemPromptExpanded() }) {
-                            Icon(
-                                imageVector = Icons.Default.Edit,
-                                contentDescription = "Системный промпт",
-                                tint = if (uiState.isSystemPromptExpanded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-
-                        // Очистить историю диалога
-                        if (uiState.messages.isNotEmpty()) {
-                            IconButton(onClick = { viewModel.clearChat() }) {
-                                Icon(
-                                    imageVector = Icons.Default.Delete,
-                                    contentDescription = "Очистить чат"
-                                )
-                            }
-                        }
-
-                    },
+                    actions = {},
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.surfaceVariant
                     )
@@ -361,18 +323,11 @@ fun ChatScreen(
                     SystemPromptCard(uiState, viewModel)
                 }
 
-                // 2. Информационная плашка статуса модели и производительности
-                DeviceStatusStrip(uiState)
-
                 // 2.5. Панель быстрого управления: Режим размышления (Вкл/Выкл), Скиллы, Браузер, Провайдер, Агент
                 QuickControlsBar(
                     uiState = uiState,
                     browserState = browserState,
-                    onToggleThinking = { viewModel.toggleThinkingEnabled() },
-                    onToggleExecutionMode = { viewModel.toggleExecutionMode() },
-                    onOpenSkills = { viewModel.setSkillsDialogVisible(true) },
                     onOpenBrowser = { viewModel.setBrowserVisible(true) },
-                    onOpenProviders = { viewModel.setProviderDialogVisible(true) },
                     onOpenAgent = { viewModel.setAgentDialogVisible(true) }
                 )
 
@@ -404,12 +359,6 @@ fun ChatScreen(
                         onOpenBrowser = { viewModel.setBrowserVisible(true) }
                     )
                 }
-
-                // 4. Панель быстрых подсказок (телеметрия, саммари, задачи)
-                QuickPromptChips(
-                    isReady = uiState.isReadyToChat,
-                    onChipClick = { type -> viewModel.insertNotePrompt(type) }
-                )
 
                 // 5. Поле ввода сообщения, очередь дополнений и кнопки отправки/очереди/остановки
                 ChatInputBar(

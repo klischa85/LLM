@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.klischa.llmnotes.AgentConfirmationMode
+import com.klischa.llmnotes.agent.AgentExecutionMode
 import com.klischa.llmnotes.browser.BrowserSearchEngine
 import com.klischa.llmnotes.FileStorageManager
 import com.klischa.llmnotes.LLMViewModel
@@ -84,6 +85,56 @@ fun AgentSettingsDialog(
                         onCheckedChange = { viewModel.setAgentModeEnabled(it) }
                     )
                 }
+
+                // Режим размышления (Thinking)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "💭 Режим размышления",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold)
+                        )
+                        Text(
+                            text = "Генерация рассуждений модели перед ответом",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = uiState.thinkingEnabled,
+                        onCheckedChange = { viewModel.setThinkingEnabled(it) }
+                    )
+                }
+
+                // Режим выполнения: Plan / Build
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "📝 Plan / ⚡ Build",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold)
+                        )
+                        Text(
+                            text = if (uiState.executionMode == AgentExecutionMode.PLAN)
+                                "Plan: только планирование, без инструментов"
+                            else "Build: выполнять инструменты",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = uiState.executionMode == AgentExecutionMode.BUILD,
+                        onCheckedChange = { viewModel.toggleExecutionMode() }
+                    )
+                }
+
+                HorizontalDivider()
 
                 OutlinedButton(
                     onClick = { showMcpSettings = true },

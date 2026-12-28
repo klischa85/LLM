@@ -349,17 +349,6 @@ fun ChatInputBar(
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                // Голосовой ввод (tinyasr на устройстве)
-                if (onVoiceClick != null) {
-                    VoiceMicButton(
-                        isRecording = voiceState.isRecording,
-                        isPreparing = voiceState.isPreparing,
-                        enabled = isReady && !voiceState.isPreparing,
-                        onClick = onVoiceClick,
-                        modifier = Modifier.align(Alignment.CenterVertically)
-                    )
-                }
-
                 // Кнопка скрепки остаётся активной даже во время ответа (можно прикрепить файл к дополнению в очередь!)
                 IconButton(
                     onClick = onAttachFileClick,
@@ -398,7 +387,17 @@ fun ChatInputBar(
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(
                         onSend = { onSendEnter() }
-                    )
+                    ),
+                    trailingIcon = if (onVoiceClick != null) {
+                        {
+                            VoiceMicButton(
+                                isRecording = voiceState.isRecording,
+                                isPreparing = voiceState.isPreparing,
+                                enabled = isReady,
+                                onClick = onVoiceClick
+                            )
+                        }
+                    } else null
                 )
 
                 if (uiState.isGenerating) {
