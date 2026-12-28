@@ -2,7 +2,12 @@
 
 package com.klischa.llmnotes.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -32,6 +37,7 @@ import androidx.compose.ui.unit.sp
 import com.klischa.llmnotes.browser.AgentBrowserEngine
 import com.klischa.llmnotes.ChatMessage
 import com.klischa.llmnotes.LLMViewModel
+import com.klischa.llmnotes.VoiceInput
 import com.klischa.llmnotes.api.LLMProviderType
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -52,9 +58,24 @@ fun ChatScreen(
     val uiState = viewModel.uiState.collectAsState().value
     val browserState = AgentBrowserEngine.state.collectAsState().value
     val context = LocalContext.current
-
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val coroutineScope = rememberCoroutineScope()
+    val voiceInput = remember { VoiceInput(context.applicationContext, coroutineScope) }
+    val voiceState = voiceInput.state.collectAsState().value
+    DisposableEffect(Unit) {
+        voiceInput.onFinalText = { text ->
+            val current = viewModel.uiState.value.inputText
+            viewModel.updateInputText(if (current.isBlank()) text else current.trimEnd() + " " + text)
+        }
+        onDispose { voiceInput.stop() }
+    }
+    val recordAudioPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) voiceInput.start("ru")
+        else Toast.makeText(context, "Нужно разрешение на микрофон", Toast.LENGTH_SHORT).show()
+    }
+
     var chatSearchQuery by remember { mutableStateOf("") }
     var pendingRollbackMessage by remember { mutableStateOf<ChatMessage?>(null) }
 
@@ -403,7 +424,19 @@ fun ChatScreen(
                     onEditQueuedItem = { viewModel.editQueuedFollowUp(it) },
                     onRemoveQueuedItem = { viewModel.removeQueuedFollowUp(it) },
                     onClearQueue = { viewModel.clearQueuedFollowUps() },
-                    onSendNextQueuedNow = { viewModel.sendNextQueuedNow() }
+                    onSendNextQueuedNow = { viewModel.sendNextQueuedNow() },
+                    voiceState = voiceState,
+                    onVoiceClick = {
+                        if (voiceState.isRecording || voiceState.isPreparing) {
+                            voiceInput.stop()
+                        } else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                            PackageManager.PERMISSION_GRANTED
+                        ) {
+                            voiceInput.start("ru")
+                        } else {
+                            recordAudioPermission.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
                 )
             }
         }

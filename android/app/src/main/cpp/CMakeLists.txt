@@ -30,6 +30,7 @@ endif()
 
 add_library(llama-android SHARED
     llama_jni.cpp
+    tinyasr_jni.cpp
     chat_template_diagnostics.cpp
     chat_template_diagnostics.h
     gguf_preflight.cpp
@@ -42,6 +43,19 @@ target_include_directories(llama-android PRIVATE
     ${LLAMA_DIR}/ggml/include
     ${LLAMA_DIR}/src
 )
+
+# tinyasr: on-device ASR (GPL-3.0-or-later). Built by scripts/build_tinyasr.sh
+# into third_party/tinyasr/lib/${ANDROID_ABI}/libtinyasr.a
+set(TINYASR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/tinyasr")
+set(TINYASR_LIB "${TINYASR_DIR}/lib/${ANDROID_ABI}/libtinyasr.a")
+if (EXISTS "${TINYASR_LIB}")
+    target_include_directories(llama-android PRIVATE "${TINYASR_DIR}/include")
+    target_link_libraries(llama-android ${TINYASR_LIB})
+    target_compile_definitions(llama-android PRIVATE TINYASR_ENABLED=1)
+    message(STATUS "tinyasr: linking ${TINYASR_LIB}")
+else()
+    message(WARNING "tinyasr: ${TINYASR_LIB} not found, voice input will be unavailable")
+endif()
 
 find_library(log-lib log)
 find_library(android-lib android)

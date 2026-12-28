@@ -35,6 +35,7 @@ import com.klischa.llmnotes.QueuedFollowUp
 import com.klischa.llmnotes.R
 import com.klischa.llmnotes.UiState
 import com.klischa.llmnotes.UniversalFileParser
+import com.klischa.llmnotes.VoiceState
 import com.klischa.llmnotes.api.LLMProviderType
 
 @Composable
@@ -223,7 +224,9 @@ fun ChatInputBar(
     onEditQueuedItem: (String) -> Unit,
     onRemoveQueuedItem: (String) -> Unit,
     onClearQueue: () -> Unit,
-    onSendNextQueuedNow: () -> Unit
+    onSendNextQueuedNow: () -> Unit,
+    voiceState: VoiceState = VoiceState(),
+    onVoiceClick: (() -> Unit)? = null
 ) {
     val isReady = uiState.isReadyToChat
     val attached = uiState.attachedDoc
@@ -346,6 +349,17 @@ fun ChatInputBar(
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                // Голосовой ввод (tinyasr на устройстве)
+                if (onVoiceClick != null) {
+                    VoiceMicButton(
+                        isRecording = voiceState.isRecording,
+                        isPreparing = voiceState.isPreparing,
+                        enabled = isReady && !voiceState.isPreparing,
+                        onClick = onVoiceClick,
+                        modifier = Modifier.align(Alignment.CenterVertically)
+                    )
+                }
+
                 // Кнопка скрепки остаётся активной даже во время ответа (можно прикрепить файл к дополнению в очередь!)
                 IconButton(
                     onClick = onAttachFileClick,
@@ -445,6 +459,16 @@ fun ChatInputBar(
                         )
                     }
                 }
+            }
+
+            val voicePartial = voiceState.partialText
+            if (voicePartial.isNotBlank()) {
+                Text(
+                    text = voicePartial,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp)
+                )
             }
         }
     }
