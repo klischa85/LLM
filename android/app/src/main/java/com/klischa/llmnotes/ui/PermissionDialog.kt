@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.klischa.llmnotes.AgentConfirmationMode
+import com.klischa.llmnotes.ui.ThemeMode
 import com.klischa.llmnotes.agent.AgentExecutionMode
 import com.klischa.llmnotes.browser.BrowserSearchEngine
 import com.klischa.llmnotes.FileStorageManager
@@ -132,6 +133,28 @@ fun AgentSettingsDialog(
                         checked = uiState.executionMode == AgentExecutionMode.BUILD,
                         onCheckedChange = { viewModel.toggleExecutionMode() }
                     )
+                }
+
+                HorizontalDivider()
+
+                // Оформление приложения
+                Text(
+                    text = "🎨 Тема",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold)
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ThemeMode.values().forEach { mode ->
+                        FilterChip(
+                            selected = uiState.themeMode == mode,
+                            onClick = { viewModel.setThemeMode(mode) },
+                            label = { Text("${mode.emoji} ${mode.title}", fontSize = 11.sp) }
+                        )
+                    }
                 }
 
                 HorizontalDivider()

@@ -221,6 +221,7 @@ fun ChatInputBar(
     onStopClick: () -> Unit,
     onAttachFileClick: () -> Unit,
     onRemoveAttachmentClick: () -> Unit,
+    onRemoveAttachmentAt: (Int) -> Unit = { onRemoveAttachmentClick() },
     onEditQueuedItem: (String) -> Unit,
     onRemoveQueuedItem: (String) -> Unit,
     onClearQueue: () -> Unit,
@@ -230,7 +231,9 @@ fun ChatInputBar(
 ) {
     val isReady = uiState.isReadyToChat
     val attached = uiState.attachedDoc
-    val hasDraft = uiState.inputText.isNotBlank() || attached != null
+    val attachedList = if (uiState.attachedDocs.isNotEmpty()) uiState.attachedDocs
+        else listOfNotNull(uiState.attachedDoc)
+    val hasDraft = uiState.inputText.isNotBlank() || attachedList.isNotEmpty()
 
     Surface(
         tonalElevation = 2.dp,
@@ -249,16 +252,8 @@ fun ChatInputBar(
                 )
             }
 
-            // Превью прикреплённого файла любого формата (с миниатюрой для скриншотов/фото/PDF/видео)
-            if (attached != null) {
-                val previewBitmap = remember(attached.imageBase64) {
-                    attached.imageBase64?.let { b64 ->
-                        try {
-                            val bytes = Base64.decode(b64, Base64.DEFAULT)
-                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                        } catch (_: Exception) { null }
-                    }
-                }
+            // Превью прикреплённых файлов (несколько файлов в одном сообщении)
+            if (attachedList.isNotEmpty()) {
                 val isTextOnlyProvider = uiState.providerSelected &&
                     !uiState.providerType.supportsVision
 
@@ -272,67 +267,91 @@ fun ChatInputBar(
                     Column(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
+                        if (attachedList.size > 1) {
+                            Text(
+                                text = "📎 Прикреплено файлов: ${attachedList.size}",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(bottom = 4.dp)
+                            )
+                        }
+                        attachedList.forEachIndexed { index, doc ->
+                            val previewBitmap = remember(doc.imageBase64) {
+                                doc.imageBase64?.let { b64 ->
+                                    try {
+                                        val bytes = Base64.decode(b64, Base64.DEFAULT)
+                                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                                    } catch (_: Exception) { null }
+                                }
+                            }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.weight(1f)
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 2.dp)
                             ) {
-                                if (previewBitmap != null) {
-                                    Image(
-                                        bitmap = previewBitmap,
-                                        contentDescription = attached.name,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .size(44.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                    )
-                                } else {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(36.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    if (previewBitmap != null) {
+                                        Image(
+                                            bitmap = previewBitmap,
+                                            contentDescription = doc.name,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(text = doc.category.emoji, fontSize = 16.sp)
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = attached.category.emoji,
-                                            fontSize = 18.sp
+                                            text = doc.name,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                            maxLines = 1,
+                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                        )
+                                        val badge = doc.summaryBadge.ifBlank {
+                                            UniversalFileParser.formatSize(doc.sizeBytes)
+                                        }
+                                        Text(
+                                            text = badge,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                                         )
                                     }
                                 }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = attached.name,
-                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                                        maxLines = 1,
-                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-                                    )
-                                    val badge = attached.summaryBadge.ifBlank {
-                                        UniversalFileParser.formatSize(attached.sizeBytes)
-                                    }
-                                    Text(
-                                        text = badge,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                IconButton(
+                                    onClick = { onRemoveAttachmentAt(index) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = "Удалить вложение",
+                                        modifier = Modifier.size(16.dp)
                                     )
                                 }
                             }
-                            IconButton(onClick = onRemoveAttachmentClick, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Default.Close, contentDescription = "Удалить вложение", modifier = Modifier.size(16.dp))
-                            }
                         }
 
-                        if (attached.imageBase64 != null && isTextOnlyProvider) {
+                        if (attachedList.any { it.imageBase64 != null } && isTextOnlyProvider) {
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "ℹ️ ${uiState.providerType.displayName} работает в текстовом режиме (будут переданы метаданные). Для визуального анализа выберите Vision-провайдер (Gemini / OpenRouter / Groq / OpenAI / Claude).",
+                                text = "ℹ️ ${uiState.providerType.displayName} работает в текстовом режиме (будут переданы метаданные). Для визуального анализа выберите Vision-провайдер.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color(0xFFB45309),
                                 lineHeight = 14.sp

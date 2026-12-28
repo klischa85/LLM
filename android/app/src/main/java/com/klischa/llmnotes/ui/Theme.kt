@@ -7,6 +7,24 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
+/** Режим оформления приложения: системный, светлый или тёмный. */
+enum class ThemeMode(val id: String, val title: String, val emoji: String) {
+    SYSTEM("system", "Как в системе", "🔄"),
+    LIGHT("light", "Светлая", "☀️"),
+    DARK("dark", "Тёмная", "🌙");
+
+    val isDark: Boolean
+        get() = this == DARK
+
+    companion object {
+        fun fromString(raw: String?): ThemeMode {
+            val v = raw?.trim()?.lowercase()
+            return values().firstOrNull { it.id == v || it.name.equals(raw, ignoreCase = true) }
+                ?: SYSTEM
+        }
+    }
+}
+
 private val DarkColorScheme = darkColorScheme(
     primary = Color(0xFF90CAF9),
     secondary = Color(0xFF80CBC4),
@@ -42,4 +60,17 @@ fun LLMNotesTheme(
         colorScheme = colorScheme,
         content = content
     )
+}
+
+@Composable
+fun LLMNotesTheme(
+    themeMode: ThemeMode,
+    content: @Composable () -> Unit
+) {
+    val dark = when (themeMode) {
+        ThemeMode.DARK -> true
+        ThemeMode.LIGHT -> false
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+    }
+    LLMNotesTheme(darkTheme = dark, content = content)
 }

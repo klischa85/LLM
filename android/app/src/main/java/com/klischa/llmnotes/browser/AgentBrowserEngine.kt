@@ -12,6 +12,7 @@ import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.DownloadListener
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -21,6 +22,9 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +41,8 @@ import org.json.JSONTokener
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
@@ -95,7 +101,12 @@ data class BrowserUiState(
     val agentActionLabel: String? = null,
     val lastError: String? = null,
     val hasLoadedPage: Boolean = false,
-    val indexedElementsCount: Int = 0
+    val indexedElementsCount: Int = 0,
+    val downloadingFile: String? = null,
+    val lastDownloadPath: String? = null,
+    val pageTranslated: Boolean = false,
+    val isTranslating: Boolean = false,
+    val detectedLanguage: String? = null
 ) {
     val shortHost: String
         get() {
@@ -294,6 +305,19 @@ object AgentBrowserEngine {
                     _state.update { it.copy(title = title) }
                 }
             }
+        }
+
+        // Скачивание файлов прямо из встроенного браузера
+        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, contentLength ->
+            val ctx = appContextRef ?: webView.context.applicationContext
+            handleDownload(
+                context = ctx,
+                url = url,
+                userAgent = userAgent ?: webView.settings.userAgentString,
+                contentDisposition = contentDisposition,
+                mimeType = mimeType,
+                contentLength = contentLength
+            )
         }
     }
 
@@ -1114,6 +1138,387 @@ object AgentBrowserEngine {
             null
         }
     }
+
+
+    // =========================================================================
+    // Скачивание файлов из встроенного браузера
+    // =========================================================================
+
+    private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private fun handleDownload(
+        context: Context,
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?,
+        contentLength: Long
+    ) {
+        val appCtx = context.applicationContext
+        val draftName = guessDownloadName(url, contentDisposition, mimeType)
+        _state.update { it.copy(downloadingFile = draftName, lastError = null) }
+        downloadScope.launch {
+            try {
+                when {
+                    url.startsWith("blob:", ignoreCase = true) -> saveBlobDownload(appCtx, url, draftName)
+                    url.startsWith("data:", ignoreCase = true) -> saveDataUrlDownload(appCtx, url, draftName)
+                    else -> downloadHttp(appCtx, url, userAgent, contentDisposition, mimeType)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Ошибка скачивания: ${e.message}")
+                _state.update {
+                    it.copy(
+                        downloadingFile = null,
+                        lastError = "Не удалось скачать файл: ${e.message ?: "неизвестная ошибка"}"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun downloadsDirectory(context: Context): File {
+        val dir = try {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        } catch (_: Exception) { null }
+        if (dir != null) {
+            try {
+                if ((dir.exists() || dir.mkdirs()) && dir.canWrite()) return dir
+            } catch (_: Exception) {}
+        }
+        val fallback = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(context.filesDir, "downloads")
+        if (!fallback.exists()) fallback.mkdirs()
+        return fallback
+    }
+
+    private fun sanitizeFileName(raw: String): String {
+        val cleaned = raw.replace(Regex("""[\\/:*?"<>|\p{Cntrl}]"""), "_").trim().trim('.')
+        val bounded = if (cleaned.length > 120) cleaned.take(120) else cleaned
+        return bounded.ifBlank { "download_${System.currentTimeMillis()}" }
+    }
+
+    private fun uniqueFile(dir: File, name: String): File {
+        var candidate = File(dir, name)
+        if (!candidate.exists()) return candidate
+        val base = name.substringBeforeLast('.', name)
+        val ext = if (name.contains('.')) "." + name.substringAfterLast('.') else ""
+        var i = 1
+        while (candidate.exists() && i < 500) {
+            candidate = File(dir, "$base ($i)$ext")
+            i++
+        }
+        return candidate
+    }
+
+    private fun guessDownloadName(url: String, contentDisposition: String?, mimeType: String?): String {
+        parseContentDispositionName(contentDisposition)?.let { return sanitizeFileName(it) }
+        val fromUrl = try {
+            val tail = Uri.parse(url).lastPathSegment
+            if (!tail.isNullOrBlank()) URLDecoder.decode(tail, "UTF-8") else null
+        } catch (_: Exception) { null }
+        if (!fromUrl.isNullOrBlank()) {
+            val withExt = if (fromUrl.contains('.')) fromUrl else fromUrl + extensionForMime(mimeType)
+            return sanitizeFileName(withExt)
+        }
+        return sanitizeFileName("download_${System.currentTimeMillis()}${extensionForMime(mimeType)}")
+    }
+
+    private fun parseContentDispositionName(value: String?): String? {
+        if (value.isNullOrBlank()) return null
+        val utf8 = Regex("""filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)""").find(value)
+        if (utf8 != null) {
+            return try { URLDecoder.decode(utf8.groupValues[1].trim().trim('"'), "UTF-8") } catch (_: Exception) { utf8.groupValues[1] }
+        }
+        val plain = Regex("""filename\s*=\s*"?([^";]+)"?""").find(value)
+        if (plain != null) return plain.groupValues[1].trim()
+        return null
+    }
+
+    private fun extensionForMime(mime: String?): String = when (mime?.lowercase(Locale.US)?.substringBefore(';')) {
+        "application/pdf" -> ".pdf"
+        "image/jpeg" -> ".jpg"
+        "image/png" -> ".png"
+        "image/webp" -> ".webp"
+        "image/gif" -> ".gif"
+        "text/plain" -> ".txt"
+        "text/html" -> ".html"
+        "application/zip" -> ".zip"
+        "audio/mpeg" -> ".mp3"
+        "video/mp4" -> ".mp4"
+        "application/vnd.android.package-archive" -> ".apk"
+        else -> ""
+    }
+
+    private fun downloadHttp(
+        context: Context,
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?
+    ) {
+        var current = url
+        var redirects = 0
+        var connection: HttpURLConnection? = null
+        while (redirects < 6) {
+            val conn = (URL(current).openConnection() as HttpURLConnection)
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 25_000
+            conn.readTimeout = 45_000
+            conn.setRequestProperty("User-Agent", userAgent ?: MOBILE_UA)
+            conn.setRequestProperty("Accept", "*/*")
+            try {
+                CookieManager.getInstance().getCookie(current)?.let { conn.setRequestProperty("Cookie", it) }
+            } catch (_: Exception) {}
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (location.isNullOrBlank()) throw IOException("HTTP $code без Location")
+                current = if (location.startsWith("http", ignoreCase = true)) location else URL(URL(current), location).toString()
+                redirects++
+                continue
+            }
+            if (code !in 200..299) {
+                conn.disconnect()
+                throw IOException("HTTP $code")
+            }
+            connection = conn
+            break
+        }
+        val conn = connection ?: throw IOException("Слишком много перенаправлений")
+
+        val headerName = parseContentDispositionName(conn.getHeaderField("Content-Disposition") ?: contentDisposition)
+        val mime = conn.contentType ?: mimeType
+        val fileName = if (headerName != null) sanitizeFileName(headerName) else guessDownloadName(url, contentDisposition, mime)
+        val dir = downloadsDirectory(context)
+        val target = uniqueFile(dir, fileName)
+
+        _state.update { it.copy(downloadingFile = target.name) }
+        try {
+            conn.inputStream.use { input ->
+                FileOutputStream(target).use { out ->
+                    input.copyTo(out, 64 * 1024)
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
+        val size = target.length()
+        _state.update {
+            it.copy(
+                downloadingFile = null,
+                lastDownloadPath = target.absolutePath,
+                lastError = null
+            )
+        }
+        Log.i(TAG, "Файл скачан: ${target.absolutePath} ($size байт)")
+    }
+
+    private suspend fun saveDataUrlDownload(context: Context, dataUrl: String, draftName: String) {
+        val payload = dataUrl.substringAfter("base64,", "")
+        if (payload.isBlank()) throw IOException("Некорректный data-URL")
+        val bytes = Base64.decode(payload, Base64.DEFAULT)
+        val mime = dataUrl.removePrefix("data:").substringBefore(';', "").ifBlank { "application/octet-stream" }
+        val dir = downloadsDirectory(context)
+        val name = sanitizeFileName(if (draftName.contains('.')) draftName else draftName + extensionForMime(mime))
+        val target = uniqueFile(dir, name)
+        FileOutputStream(target).use { it.write(bytes) }
+        _state.update {
+            it.copy(downloadingFile = null, lastDownloadPath = target.absolutePath, lastError = null)
+        }
+    }
+
+    private suspend fun saveBlobDownload(context: Context, blobUrl: String, draftName: String) {
+        val wv = sharedWebView ?: throw IOException("Страница недоступна")
+        val escaped = blobUrl.replace("\\", "\\\\").replace("'", "\\'")
+        evalJsInternal(
+            wv,
+            "(function(){ window.__llmBlob=''; try { var x=new XMLHttpRequest(); x.open('GET','$escaped',true);" +
+                " x.responseType='blob'; x.onload=function(){ if(!x.response){ window.__llmBlob=''; return; }" +
+                " var r=new FileReader(); r.onloadend=function(){ window.__llmBlob=r.result||''; }; r.readAsDataURL(x.response); };" +
+                " x.onerror=function(){ window.__llmBlob=''; }; x.send(); } catch(e){ window.__llmBlob=''; } return 'ok'; })()"
+        )
+        var dataUrl = ""
+        var waited = 0
+        while (waited < 20_000) {
+            delay(300)
+            waited += 300
+            dataUrl = evalJsInternal(wv, "String(window.__llmBlob || '')")
+            if (dataUrl.startsWith("data:")) break
+        }
+        if (!dataUrl.startsWith("data:")) throw IOException("Не удалось получить blob-файл")
+        saveDataUrlDownload(context, dataUrl, draftName)
+    }
+
+    // =========================================================================
+    // Перевод страницы на русский с автоопределением языка
+    // =========================================================================
+
+    private val COLLECT_TEXT_JS = """
+        (function(){
+          if (window.__llmAsrTranslating) return 'busy';
+          var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+            acceptNode: function(node){
+              if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+              var p = node.parentElement;
+              if (!p) return NodeFilter.FILTER_REJECT;
+              var tag = p.tagName;
+              if (/^(SCRIPT|STYLE|NOSCRIPT|TEXTAREA|CODE|PRE|KBD|SAMP)$/.test(tag)) return NodeFilter.FILTER_REJECT;
+              if (p.isContentEditable) return NodeFilter.FILTER_REJECT;
+              if (node.nodeValue.length > 1200) return NodeFilter.FILTER_REJECT;
+              return NodeFilter.FILTER_ACCEPT;
+            }
+          });
+          var nodes = [], texts = [], n;
+          while ((n = walker.nextNode())) {
+            nodes.push(n);
+            texts.push(n.nodeValue);
+            if (nodes.length >= 250) break;
+          }
+          window.__llmNodes = nodes;
+          window.__llmOrigText = texts.slice();
+          return JSON.stringify(texts);
+        })()
+    """.trimIndent()
+
+    /** Скачивает текущую страницу (или файл по текущему URL) в папку Downloads. */
+    fun downloadCurrentPage(context: Context): Boolean {
+        val url = _state.value.currentUrl
+        if (url.isBlank() || url == "about:blank") return false
+        handleDownload(context.applicationContext, url, null, null, null, -1L)
+        return true
+    }
+
+    suspend fun translatePage(context: Context, targetLang: String = "ru"): BrowserActionResult = actionMutex.withLock {
+        setAgentAction("Перевод страницы…")
+        _state.update { it.copy(isTranslating = true) }
+        try {
+            val wv = ensureWebView(context)
+            val raw = evalJsInternal(wv, COLLECT_TEXT_JS)
+            if (raw.isBlank() || raw == "busy") {
+                return@withLock BrowserActionResult(false, "Перевод недоступен", "Не удалось прочитать текст страницы")
+            }
+            val originals = try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
+            if (originals.length() == 0) {
+                return@withLock BrowserActionResult(false, "Текст не найден", "На странице нет текста для перевода")
+            }
+
+            var detected: String? = _state.value.detectedLanguage
+            val pairs = JSONArray()
+            for (i in 0 until originals.length()) {
+                val original = originals.optString(i, "")
+                if (original.isBlank()) continue
+                val translated = translateChunk(original, targetLang, detected)
+                if (translated.second != null) detected = translated.second
+                if (!translated.first.isNullOrBlank()) {
+                    val item = JSONObject()
+                    item.put("i", i)
+                    item.put("t", translated.first)
+                    pairs.put(item)
+                }
+            }
+
+            if (pairs.length() > 0) {
+                val js = "(function(){ var items = $pairs; if(!window.__llmNodes) return 0;" +
+                    " for (var k=0;k<items.length;k++){ var it=items[k]; var nd=window.__llmNodes[it.i]; if(nd) nd.nodeValue=it.t; }" +
+                    " return items.length; })()"
+                evalJsInternal(wv, js)
+            }
+
+            val detectedCode = detected ?: "auto"
+            _state.update {
+                it.copy(
+                    pageTranslated = true,
+                    detectedLanguage = detectedCode,
+                    isTranslating = false
+                )
+            }
+            val langName = languageDisplayName(detectedCode)
+            BrowserActionResult(
+                ok = true,
+                summary = "Переведено на русский (исходный язык: $langName)",
+                output = "Страница переведена на русский. Определённый язык оригинала: $langName ($detectedCode)."
+            )
+        } catch (e: Exception) {
+            _state.update { it.copy(isTranslating = false) }
+            BrowserActionResult(false, "Ошибка перевода", "Не удалось перевести страницу: ${e.message ?: "ошибка сети"}")
+        } finally {
+            setAgentAction(null)
+        }
+    }
+
+    suspend fun restoreOriginalPage(context: Context): Boolean {
+        val wv = ensureWebView(context)
+        val res = evalJsInternal(
+            wv,
+            "(function(){ if(!window.__llmNodes || !window.__llmOrigText) return 0;" +
+                " for (var i=0;i<window.__llmNodes.length;i++){ if(window.__llmNodes[i] && window.__llmOrigText[i]!=null) window.__llmNodes[i].nodeValue = window.__llmOrigText[i]; }" +
+                " return window.__llmNodes.length; })()"
+        ).toIntOrNull() ?: 0
+        _state.update { it.copy(pageTranslated = false) }
+        return res > 0
+    }
+
+    private fun languageDisplayName(code: String): String = when (code.lowercase(Locale.US).substringBefore('-')) {
+        "ru" -> "русский"
+        "en" -> "английский"
+        "uk" -> "украинский"
+        "de" -> "немецкий"
+        "fr" -> "французский"
+        "es" -> "испанский"
+        "it" -> "итальянский"
+        "pt" -> "португальский"
+        "pl" -> "польский"
+        "zh-cn", "zh" -> "китайский"
+        "ja" -> "японский"
+        "ko" -> "корейский"
+        "ar" -> "арабский"
+        "tr" -> "турецкий"
+        "nl" -> "нидерландский"
+        "cs" -> "чешский"
+        "auto" -> "не определён"
+        else -> code
+    }
+
+    /** Переводит фрагмент текста; возвращает (перевод, определённый язык). */
+    private suspend fun translateChunk(text: String, targetLang: String, knownDetected: String?): Pair<String?, String?> =
+        withContext(Dispatchers.IO) {
+            if (text.isBlank()) return@withContext Pair(null, null)
+            if (knownDetected == null || knownDetected.isBlank()) {
+                // Первый вызов с sl=auto — язык определит сам сервис
+            }
+            val body = "client=gtx&sl=auto&tl=$targetLang&dt=t&q=" + URLEncoder.encode(text, "UTF-8")
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL("https://translate.googleapis.com/translate_a/single").openConnection() as HttpURLConnection)
+                conn.requestMethod = "POST"
+                conn.connectTimeout = 12_000
+                conn.readTimeout = 20_000
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8")
+                conn.setRequestProperty("User-Agent", MOBILE_UA)
+                conn.outputStream.use { it.write(bytes) }
+                if (conn.responseCode !in 200..299) return@withContext Pair(null, null)
+                val json = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val root = JSONArray(json)
+                val segments = root.optJSONArray(0)
+                val sb = StringBuilder()
+                if (segments != null) {
+                    for (i in 0 until segments.length()) {
+                        val seg = segments.optJSONArray(i) ?: continue
+                        val piece = seg.optString(0, "")
+                        if (piece.isNotEmpty()) sb.append(piece)
+                    }
+                }
+                val detected = if (root.length() > 2) root.optString(2, "") else ""
+                Pair(sb.toString().ifBlank { null }, detected.ifBlank { null })
+            } catch (_: Exception) {
+                Pair(null, null)
+            } finally {
+                try { conn?.disconnect() } catch (_: Exception) {}
+            }
+        }
+
 
     private data class PageSnapshot(
         val title: String,

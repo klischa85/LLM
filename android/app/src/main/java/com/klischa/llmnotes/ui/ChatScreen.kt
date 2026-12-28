@@ -370,6 +370,7 @@ fun ChatScreen(
                     onStopClick = { viewModel.stopGeneration() },
                     onAttachFileClick = onAttachFileClick,
                     onRemoveAttachmentClick = { viewModel.clearAttachment() },
+                    onRemoveAttachmentAt = { idx -> viewModel.removeAttachmentAt(idx) },
                     onEditQueuedItem = { viewModel.editQueuedFollowUp(it) },
                     onRemoveQueuedItem = { viewModel.removeQueuedFollowUp(it) },
                     onClearQueue = { viewModel.clearQueuedFollowUps() },
@@ -403,7 +404,9 @@ fun ChatScreen(
                 onToggleDesktopMode = { viewModel.setBrowserDesktopMode(it) },
                 onClearCookies = { viewModel.clearBrowserData() },
                 onAttachScreenshotToChat = { viewModel.attachBrowserScreenshotToChat() },
-                onAttachTextToChat = { viewModel.attachBrowserTextToChat() }
+                onAttachTextToChat = { viewModel.attachBrowserTextToChat() },
+                onTranslateToggle = { viewModel.toggleBrowserTranslation() },
+                onDownloadCurrentPage = { viewModel.downloadCurrentBrowserPage() }
             )
         }
 

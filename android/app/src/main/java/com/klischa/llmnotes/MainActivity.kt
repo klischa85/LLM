@@ -13,8 +13,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.ViewModelProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import com.klischa.llmnotes.ui.ChatScreen
 import com.klischa.llmnotes.ui.LLMNotesTheme
+import com.klischa.llmnotes.ui.ThemeMode
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -27,11 +30,11 @@ class MainActivity : ComponentActivity() {
 
     // Универсальный лаунчер выбора файла ЛЮБОГО формата (скриншоты, фото, PDF, Office, архивы, аудио/видео, текст, бинарники)
     private val openAttachmentLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        uri?.let {
-            val directPath = getRealPathFromUri(it)
-            viewModel.attachUri(it, directPath) { errMsg ->
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        uris.forEach { uri ->
+            val directPath = getRealPathFromUri(uri)
+            viewModel.attachUri(uri, directPath) { errMsg ->
                 runOnUiThread {
                     Toast.makeText(this, errMsg, Toast.LENGTH_LONG).show()
                 }
@@ -92,7 +95,8 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
 
         setContent {
-            LLMNotesTheme {
+            val uiState by viewModel.uiState.collectAsState()
+            LLMNotesTheme(themeMode = uiState.themeMode) {
                 ChatScreen(
                     viewModel = viewModel,
                     onSelectModelClick = {

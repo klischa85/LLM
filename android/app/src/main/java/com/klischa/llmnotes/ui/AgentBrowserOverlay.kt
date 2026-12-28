@@ -51,7 +51,9 @@ fun AgentBrowserOverlay(
     onToggleDesktopMode: (Boolean) -> Unit,
     onClearCookies: () -> Unit,
     onAttachScreenshotToChat: () -> Unit,
-    onAttachTextToChat: () -> Unit
+    onAttachTextToChat: () -> Unit,
+    onTranslateToggle: () -> Unit = {},
+    onDownloadCurrentPage: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -256,6 +258,42 @@ fun AgentBrowserOverlay(
                         )
 
                         AssistChip(
+                            onClick = {
+                                Toast.makeText(
+                                    context,
+                                    if (browserState.pageTranslated)
+                                        "↩️ Возвращён оригинальный текст страницы"
+                                    else
+                                        "🌐 Перевод страницы на русский…",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                onTranslateToggle()
+                            },
+                            enabled = browserState.hasLoadedPage && !browserState.isTranslating,
+                            label = {
+                                Text(
+                                    when {
+                                        browserState.isTranslating -> "⏳ Перевод…"
+                                        browserState.pageTranslated -> "↩️ Оригинал"
+                                        else -> "🌐 Перевести"
+                                    },
+                                    fontSize = 11.sp
+                                )
+                            }
+                        )
+
+                        AssistChip(
+                            onClick = { onDownloadCurrentPage() },
+                            enabled = browserState.hasLoadedPage || browserState.downloadingFile != null,
+                            label = {
+                                Text(
+                                    if (browserState.downloadingFile != null) "⏳ Скачивание…" else "⬇️ Скачать",
+                                    fontSize = 11.sp
+                                )
+                            }
+                        )
+
+                        AssistChip(
                             onClick = { onAttachScreenshotToChat() },
                             enabled = browserState.hasLoadedPage,
                             label = { Text("📸 В чат", fontSize = 11.sp) }
@@ -318,6 +356,38 @@ fun AgentBrowserOverlay(
                                     Text("Стоп", fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
                                 }
                             }
+                        }
+                    }
+
+                    // Уведомление о скачивании
+                    val dl = browserState.downloadingFile
+                    if (!dl.isNullOrBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "⬇️ Скачивание: $dl",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    } else if (!browserState.lastDownloadPath.isNullOrBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "✅ Файл сохранён: ${browserState.lastDownloadPath}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
 

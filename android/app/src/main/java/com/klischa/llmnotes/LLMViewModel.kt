@@ -37,6 +37,7 @@ import com.klischa.llmnotes.llm.LLMFlags
 import com.klischa.llmnotes.llm.LocalModelInfo
 import com.klischa.llmnotes.llm.formatLocalBytes
 import com.klischa.llmnotes.browser.BrowserSearchEngine
+import com.klischa.llmnotes.ui.ThemeMode
 import com.klischa.llmnotes.security.PermissionGate
 import com.klischa.llmnotes.security.SecureKeyStore
 import com.klischa.llmnotes.ui.buildDeepSeekSystemPrefix
@@ -110,6 +111,7 @@ data class QueuedFollowUp(
     val id: String = UUID.randomUUID().toString(),
     val text: String,
     val attachedDoc: AttachedDoc? = null,
+    val attachedDocs: List<AttachedDoc> = emptyList(),
     val createdAt: Long = System.currentTimeMillis()
 )
 
@@ -120,6 +122,8 @@ data class UiState(
     val isGenerating: Boolean = false,
     val inputText: String = "",
     val attachedDoc: AttachedDoc? = null,
+    /** Несколько прикреплённых файлов (основной список; attachedDoc — устаревшее одиночное поле). */
+    val attachedDocs: List<AttachedDoc> = emptyList(),
     val messages: List<ChatMessage> = emptyList(),
     val currentChatId: String = "",
     val chatSessions: List<com.klischa.llmnotes.data.ChatSession> = emptyList(),
@@ -176,6 +180,7 @@ data class UiState(
     val deepSeekSkillsEnabled: Boolean = false,
     val browserSearchEngine: BrowserSearchEngine = BrowserSearchEngine.DUCKDUCKGO,
     val browserIncognitoMode: Boolean = false,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val termuxStatus: TermuxStatus = TermuxStatus(isInstalled = false, hasRunPermission = false),
     val termuxTestOutput: String = "",
     val isTestingTermux: Boolean = false,
@@ -263,6 +268,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         private const val PREF_AGENT_CONFIRM_MODE = "agent_confirm_mode"
         private const val PREF_BROWSER_SEARCH_ENGINE = "browser_search_engine"
         private const val PREF_BROWSER_INCOGNITO = "browser_incognito"
+        private const val PREF_THEME_MODE = "theme_mode"
         private const val PREF_DS_TOOL_LOOP_ENABLED = "ds_tool_loop_enabled"
         private const val PREF_DS_ENABLED_TOOLS = "ds_enabled_tools"
         private const val PREF_DS_SKILLS_ENABLED = "ds_skills_enabled"
@@ -477,6 +483,11 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val savedEngineStr = prefs.getString(PREF_BROWSER_SEARCH_ENGINE, BrowserSearchEngine.DUCKDUCKGO.id)
         val browserEngine = BrowserSearchEngine.fromString(savedEngineStr) ?: BrowserSearchEngine.DUCKDUCKGO
         val browserIncognito = prefs.getBoolean(PREF_BROWSER_INCOGNITO, false)
+        val themeMode = try {
+            ThemeMode.valueOf(prefs.getString(PREF_THEME_MODE, ThemeMode.SYSTEM.name) ?: ThemeMode.SYSTEM.name)
+        } catch (_: Exception) {
+            ThemeMode.SYSTEM
+        }
         val dsToolLoop = prefs.getBoolean(PREF_DS_TOOL_LOOP_ENABLED, false)
         val dsSkills = prefs.getBoolean(PREF_DS_SKILLS_ENABLED, false)
         val dsToolsRaw = prefs.getStringSet(PREF_DS_ENABLED_TOOLS, null)
@@ -533,6 +544,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 agentConfirmationMode = confirmMode,
                 browserSearchEngine = browserEngine,
                 browserIncognitoMode = browserIncognito,
+                themeMode = themeMode,
                 deepSeekToolLoopEnabled = dsToolLoop,
                 deepSeekEnabledTools = dsTools,
                 deepSeekSkillsEnabled = dsSkills,
@@ -669,6 +681,29 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         AgentBrowserEngine.setDesktopMode(enabled)
     }
 
+    fun toggleBrowserTranslation() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val engineState = AgentBrowserEngine.state.value
+            val msg = if (engineState.pageTranslated) {
+                val ok = AgentBrowserEngine.restoreOriginalPage(getApplication())
+                if (ok) "↩️ Показан оригинал страницы" else "⚠️ Не удалось вернуть оригинал"
+            } else {
+                val res = AgentBrowserEngine.translatePage(getApplication(), "ru")
+                if (res.ok) "🌐 ${res.summary}" else "⚠️ ${res.summary}"
+            }
+            _uiState.update { it.copy(statusMessage = msg) }
+        }
+    }
+
+    fun downloadCurrentBrowserPage() {
+        val started = AgentBrowserEngine.downloadCurrentPage(getApplication())
+        _uiState.update {
+            it.copy(
+                statusMessage = if (started) "⬇️ Скачивание файла…" else "⚠️ Нечего скачивать: страница не открыта"
+            )
+        }
+    }
+
     fun clearBrowserData() {
         AgentBrowserEngine.clearBrowsingData()
         _uiState.update { it.copy(statusMessage = "🧹 Куки, кэш и история браузера очищены") }
@@ -699,6 +734,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     attachedDoc = doc,
+                    attachedDocs = it.attachedDocs + doc,
                     isBrowserVisible = false,
                     statusMessage = "📸 Скриншот $host (${w}x${h}) прикреплён к сообщению"
                 )
@@ -727,6 +763,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     attachedDoc = doc,
+                    attachedDocs = it.attachedDocs + doc,
                     isBrowserVisible = false,
                     statusMessage = "📄 Текст страницы «${title.take(32)}» прикреплён к сообщению"
                 )
@@ -944,7 +981,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
     fun enqueueFollowUp(userText: String = _uiState.value.inputText) {
         val state = _uiState.value
-        val attached = state.attachedDoc
+        val attachList = if (state.attachedDocs.isNotEmpty()) state.attachedDocs
+            else listOfNotNull(state.attachedDoc)
+        val attached = attachList.firstOrNull()
         val cleanText = userText.trim()
         if (cleanText.isEmpty() && attached == null) return
 
@@ -955,12 +994,13 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 else -> "Дополнение: проанализируй прикреплённый файл (${attached?.name ?: "файл"})"
             }
         }
-        val item = QueuedFollowUp(text = finalText, attachedDoc = attached)
+        val item = QueuedFollowUp(text = finalText, attachedDoc = attached, attachedDocs = attachList)
         _uiState.update { current ->
             val newQueue = current.queuedFollowUps + item
             current.copy(
                 inputText = "",
                 attachedDoc = null,
+                attachedDocs = emptyList(),
                 queuedFollowUps = newQueue,
                 statusMessage = "🕒 Дополнение в очереди (${newQueue.size}) — отправится после текущего ответа"
             )
@@ -1369,14 +1409,42 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    fun setThemeMode(mode: ThemeMode) {
+        val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(PREF_THEME_MODE, mode.name).apply()
+        _uiState.update { it.copy(themeMode = mode) }
+    }
+
     fun attachParsedDoc(doc: AttachedDoc) {
-        _uiState.update {
-            it.copy(
+        _uiState.update { current ->
+            val list = current.attachedDocs + doc
+            current.copy(
+                attachedDocs = list,
                 attachedDoc = doc,
-                statusMessage = "${doc.category.emoji} Прикреплён файл: ${doc.name}" +
-                    if (doc.summaryBadge.isNotBlank()) " (${doc.summaryBadge})" else ""
+                statusMessage = if (list.size > 1) {
+                    "📎 Прикреплено файлов: ${list.size} (последний: ${doc.name})"
+                } else {
+                    "${doc.category.emoji} Прикреплён файл: ${doc.name}" +
+                        if (doc.summaryBadge.isNotBlank()) " (${doc.summaryBadge})" else ""
+                }
             )
         }
+    }
+
+    fun removeAttachmentAt(index: Int) {
+        _uiState.update { current ->
+            val list = current.attachedDocs.toMutableList()
+            if (index in list.indices) list.removeAt(index)
+            current.copy(
+                attachedDocs = list,
+                attachedDoc = list.lastOrNull(),
+                statusMessage = if (list.isEmpty()) "Вложения удалены" else "📎 Осталось файлов: ${list.size}"
+            )
+        }
+    }
+
+    fun clearAttachments() {
+        _uiState.update { it.copy(attachedDocs = emptyList(), attachedDoc = null) }
     }
 
     /**
@@ -1399,7 +1467,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearAttachment() {
-        _uiState.update { it.copy(attachedDoc = null) }
+        _uiState.update { it.copy(attachedDoc = null, attachedDocs = emptyList()) }
     }
 
     fun saveCodeBlock(code: String, suggestedName: String? = null, language: String? = null): File {
@@ -1967,9 +2035,14 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val attached = explicitAttachment ?: if (useCurrentUiAttachment) stateSnapshot.attachedDoc else null
+        val attachedList: List<AttachedDoc> = explicitAttachment?.let { listOf(it) }
+            ?: if (useCurrentUiAttachment) {
+                if (stateSnapshot.attachedDocs.isNotEmpty()) stateSnapshot.attachedDocs
+                else listOfNotNull(stateSnapshot.attachedDoc)
+            } else emptyList()
+        val attached = attachedList.firstOrNull()
         val rawPrompt = userText.trim()
-        if (rawPrompt.isEmpty() && attached == null) return
+        if (rawPrompt.isEmpty() && attachedList.isEmpty()) return
 
         val prompt = rawPrompt.ifEmpty {
             when (attached?.category) {
@@ -2037,9 +2110,12 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        val displayUserText = if (attached != null) {
-            val badge = attached.summaryBadge.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
-            "${attached.category.emoji} ${attached.name}$badge\n$prompt"
+        val displayUserText = if (attachedList.isNotEmpty()) {
+            val names = attachedList.joinToString(", ") { d ->
+                val badge = d.summaryBadge.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+                "${d.category.emoji} ${d.name}$badge"
+            }
+            "$names\n$prompt"
         } else {
             prompt
         }
@@ -2077,6 +2153,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 inputText = if (useCurrentUiAttachment) "" else it.inputText,
                 attachedDoc = if (useCurrentUiAttachment) null else it.attachedDoc,
+                attachedDocs = if (useCurrentUiAttachment) emptyList() else it.attachedDocs,
                 messages = updatedMessages,
                 isGenerating = true,
                 pendingToolApproval = null,
@@ -2275,17 +2352,21 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
             // 3. Текущее сообщение пользователя с проверкой вложений и локальных файлов (любых форматов)
             val currentImageDataUrls = mutableListOf<String>()
-            val filePrefix = if (attached != null) {
-                if (attached.imageBase64 != null) {
-                    currentImageDataUrls.add("data:image/jpeg;base64,${attached.imageBase64}")
+            val filePrefix = if (attachedList.isNotEmpty()) {
+                val sb = StringBuilder()
+                for (doc in attachedList) {
+                    if (doc.imageBase64 != null) {
+                        currentImageDataUrls.add("data:image/jpeg;base64,${doc.imageBase64}")
+                    }
+                    val sizeLabel = UniversalFileParser.formatSize(doc.sizeBytes)
+                    if (doc.category == AttachmentCategory.TEXT) {
+                        val ext = doc.name.substringAfterLast('.', "").lowercase()
+                        sb.append("[Прикреплённый файл: ${doc.name} ($sizeLabel)]:\n```$ext\n${doc.content}\n```\n\n")
+                    } else {
+                        sb.append("[Прикреплённый файл: ${doc.name} ($sizeLabel, ${doc.mimeType})]:\n${doc.content}\n\n")
+                    }
                 }
-                val sizeLabel = UniversalFileParser.formatSize(attached.sizeBytes)
-                if (attached.category == AttachmentCategory.TEXT) {
-                    val ext = attached.name.substringAfterLast('.', "").lowercase()
-                    "[Прикреплённый файл: ${attached.name} ($sizeLabel)]:\n```$ext\n${attached.content}\n```\n\n"
-                } else {
-                    "[Прикреплённый файл: ${attached.name} ($sizeLabel, ${attached.mimeType})]:\n${attached.content}\n\n"
-                }
+                sb.toString()
             } else ""
 
             val (enrichedPrompt, loadedLocalFiles, localImages) =
