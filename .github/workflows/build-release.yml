@@ -31,6 +31,22 @@ jobs:
           gradle-version: '8.6'
           cache-disabled: true
 
+      - name: Clone and patch llama.cpp (b3600)
+        run: |
+          git clone --depth 1 --branch b3600 https://github.com/ggerganov/llama.cpp.git android/app/src/main/cpp/llama_cpp
+          python3 scripts/patch_llama_cpp.py android/app/src/main/cpp/llama_cpp
+
+      - name: Configure Android SDK, NDK, and CMake
+        run: |
+          echo "sdk.dir=${ANDROID_HOME}" > android/local.properties
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "ndk;26.1.10909125" \
+            "cmake;3.22.1"
+
       - name: Set up Rust (Android target)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -52,22 +68,6 @@ jobs:
           gzip -dc /tmp/tinyasr-models/models/en-ru-uk.tzf.gz > android/app/src/main/assets/asr/en-ru-uk.tzf
           gzip -dc /tmp/tinyasr-models/models/silero_vad.onnx.gz > android/app/src/main/assets/asr/silero_vad.onnx
           ls -lh android/app/src/main/assets/asr/
-
-      - name: Clone and patch llama.cpp (b3600)
-        run: |
-          git clone --depth 1 --branch b3600 https://github.com/ggerganov/llama.cpp.git android/app/src/main/cpp/llama_cpp
-          python3 scripts/patch_llama_cpp.py android/app/src/main/cpp/llama_cpp
-
-      - name: Configure Android SDK, NDK, and CMake
-        run: |
-          echo "sdk.dir=${ANDROID_HOME}" > android/local.properties
-          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" --install \
-            "platforms;android-34" \
-            "build-tools;34.0.0" \
-            "ndk;26.1.10909125" \
-            "cmake;3.22.1"
 
       - name: Decode permanent release signing keystore
         env:
