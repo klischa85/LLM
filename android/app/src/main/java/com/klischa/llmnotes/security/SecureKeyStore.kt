@@ -1,20 +1,16 @@
 package com.klischa.llmnotes.security
 
 import android.content.Context
-import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
 import com.klischa.llmnotes.api.LLMProviderType
 import java.security.KeyStore
-import java.security.MessageDigest
-import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 /**
  * Защищённое локальное хранилище API-ключей.
@@ -33,11 +29,8 @@ object SecureKeyStore {
     private const val SECURE_PREFS_NAME = "llm_secure_keys_v1"
     private const val LEGACY_PREFS_NAME = "llm_app_prefs"
     private const val PREFIX_KEYSTORE = "ks1:"
-    private const val PREFIX_FALLBACK = "fb1:"
     private const val GCM_IV_BYTES = 12
     private const val GCM_TAG_BITS = 128
-
-    private val secureRandom = SecureRandom()
 
     @Volatile
     private var migrated = false
@@ -64,17 +57,23 @@ object SecureKeyStore {
         )
 
         var hadLegacyKeys = false
+        var migrationFailed = false
         for ((provider, rawVal) in legacyMap) {
             val clean = rawVal?.trim().orEmpty()
             if (clean.isNotEmpty()) {
                 hadLegacyKeys = true
                 if (!hasKeyInternal(appCtx, provider)) {
-                    saveKeyInternal(appCtx, provider, clean)
+                    try {
+                        saveKeyInternal(appCtx, provider, clean)
+                    } catch (e: Exception) {
+                        migrationFailed = true
+                        Log.e(TAG, "Не удалось перенести ключ ${provider.name} в Android Keystore: ${e.message}")
+                    }
                 }
             }
         }
 
-        // Удаляем любые следы открытых ключей из старого SharedPreferences
+        // Удаляем следы открытых ключей только после успешного шифрования всех перенесённых ключей.
         val hasAnyLegacyField = listOf(
             "deepseek_key",
             "openrouter_key",
@@ -84,7 +83,7 @@ object SecureKeyStore {
             "opencode_api_key"
         ).any { legacy.contains(it) }
 
-        if (hadLegacyKeys || hasAnyLegacyField) {
+        if ((hadLegacyKeys || hasAnyLegacyField) && !migrationFailed) {
             legacy.edit()
                 .remove("deepseek_key")
                 .remove("openrouter_key")
@@ -95,7 +94,7 @@ object SecureKeyStore {
                 .commit()
             Log.i(TAG, "Старые открытые API-ключи перенесены в зашифрованное хранилище и очищены.")
         }
-        migrated = true
+        migrated = !migrationFailed
     }
 
     @Synchronized
@@ -117,18 +116,16 @@ object SecureKeyStore {
 
     @Synchronized
     fun getKey(context: Context, provider: LLMProviderType): String {
-        if (provider == LLMProviderType.LOCAL_GGUF) return ""
         val appCtx = context.applicationContext
         migrateLegacyPlaintextKeys(appCtx)
         val stored = appCtx.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
             .getString(prefKey(provider), null)
             ?: return ""
-        return decrypt(appCtx, stored) ?: ""
+        return decrypt(stored) ?: ""
     }
 
     @Synchronized
     fun hasKey(context: Context, provider: LLMProviderType): Boolean {
-        if (provider == LLMProviderType.LOCAL_GGUF) return false
         val appCtx = context.applicationContext
         migrateLegacyPlaintextKeys(appCtx)
         return hasKeyInternal(appCtx, provider)
@@ -139,14 +136,14 @@ object SecureKeyStore {
     fun saveSecret(context: Context, key: String, value: String) {
         val prefs = context.applicationContext.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
         if (value.isBlank()) prefs.edit().remove("secret_$key").commit()
-        else prefs.edit().putString("secret_$key", encrypt(context.applicationContext, value.trim())).commit()
+        else prefs.edit().putString("secret_$key", encrypt(value.trim())).commit()
     }
 
     @Synchronized
     fun getSecret(context: Context, key: String): String {
         val stored = context.applicationContext.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
             .getString("secret_$key", null) ?: return ""
-        return decrypt(context.applicationContext, stored).orEmpty()
+        return decrypt(stored).orEmpty()
     }
 
     /**
@@ -165,7 +162,6 @@ object SecureKeyStore {
         migrateLegacyPlaintextKeys(appCtx)
         val result = mutableMapOf<LLMProviderType, String>()
         for (provider in LLMProviderType.values()) {
-            if (provider == LLMProviderType.LOCAL_GGUF) continue
             val mask = getKeyMask(appCtx, provider)
             if (mask.isNotEmpty()) {
                 result[provider] = mask
@@ -188,18 +184,17 @@ object SecureKeyStore {
         val stored = appCtx.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
             .getString(prefKey(provider), null)
             ?: return false
-        return !decrypt(appCtx, stored).isNullOrEmpty()
+        return !decrypt(stored).isNullOrEmpty()
     }
 
     private fun saveKeyInternal(appCtx: Context, provider: LLMProviderType, rawKey: String) {
-        if (provider == LLMProviderType.LOCAL_GGUF) return
         val clean = rawKey.trim()
         val prefs = appCtx.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
         if (clean.isEmpty()) {
             prefs.edit().remove(prefKey(provider)).commit()
             return
         }
-        val encrypted = encrypt(appCtx, clean)
+        val encrypted = encrypt(clean)
         prefs.edit().putString(prefKey(provider), encrypted).commit()
     }
 
@@ -221,21 +216,16 @@ object SecureKeyStore {
         return keyGenerator.generateKey()
     }
 
-    private fun deriveFallbackKey(appCtx: Context): SecretKey {
-        val androidId = try {
-            Settings.Secure.getString(appCtx.contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
-        } catch (_: Exception) {
-            ""
-        }
-        val material = "llmnotes_fb_v1|${appCtx.packageName}|$androidId"
-        val digest = MessageDigest.getInstance("SHA-256").digest(material.toByteArray(Charsets.UTF_8))
-        return SecretKeySpec(digest, "AES")
-    }
-
-    private fun encrypt(appCtx: Context, plainText: String): String {
+    private fun encrypt(plainText: String): String {
         val plainBytes = plainText.toByteArray(Charsets.UTF_8)
-        return try {
-            val key = getOrCreateKeystoreSecretKey()
+        val key = try {
+            getOrCreateKeystoreSecretKey()
+        } catch (e: Exception) {
+            // Fail closed: never fall back to a predictable software key.
+            Log.e(TAG, "AndroidKeyStore недоступен: ${e.message}")
+            throw IllegalStateException("Защищённое хранилище Android Keystore недоступно", e)
+        }
+        try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key)
             val iv = cipher.iv
@@ -243,33 +233,24 @@ object SecureKeyStore {
             val combined = ByteArray(iv.size + cipherBytes.size)
             System.arraycopy(iv, 0, combined, 0, iv.size)
             System.arraycopy(cipherBytes, 0, combined, iv.size, cipherBytes.size)
-            PREFIX_KEYSTORE + Base64.encodeToString(combined, Base64.NO_WRAP)
+            return PREFIX_KEYSTORE + Base64.encodeToString(combined, Base64.NO_WRAP)
         } catch (e: Exception) {
-            Log.w(TAG, "AndroidKeyStore недоступен (${e.message}), используется аппаратный AES-GCM fallback")
-            val key = deriveFallbackKey(appCtx)
-            val iv = ByteArray(GCM_IV_BYTES).also { secureRandom.nextBytes(it) }
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-            val cipherBytes = cipher.doFinal(plainBytes)
-            val combined = ByteArray(iv.size + cipherBytes.size)
-            System.arraycopy(iv, 0, combined, 0, iv.size)
-            System.arraycopy(cipherBytes, 0, combined, iv.size, cipherBytes.size)
-            PREFIX_FALLBACK + Base64.encodeToString(combined, Base64.NO_WRAP)
+            Log.e(TAG, "Не удалось зашифровать секрет: ${e.message}")
+            throw IllegalStateException("Ошибка шифрования секрета", e)
         }
     }
 
-    private fun decrypt(appCtx: Context, stored: String): String? {
+    private fun decrypt(stored: String): String? {
         return try {
-            val (useKeystore, b64) = when {
-                stored.startsWith(PREFIX_KEYSTORE) -> true to stored.removePrefix(PREFIX_KEYSTORE)
-                stored.startsWith(PREFIX_FALLBACK) -> false to stored.removePrefix(PREFIX_FALLBACK)
-                else -> return null
-            }
+            // Legacy "fb1:" values used a key derived from ANDROID_ID. That scheme is
+            // intentionally not accepted anymore; the user must re-enter the secret.
+            if (!stored.startsWith(PREFIX_KEYSTORE)) return null
+            val b64 = stored.removePrefix(PREFIX_KEYSTORE)
             val combined = Base64.decode(b64, Base64.NO_WRAP)
             if (combined.size <= GCM_IV_BYTES) return null
             val iv = combined.copyOfRange(0, GCM_IV_BYTES)
             val cipherBytes = combined.copyOfRange(GCM_IV_BYTES, combined.size)
-            val key = if (useKeystore) getOrCreateKeystoreSecretKey() else deriveFallbackKey(appCtx)
+            val key = getOrCreateKeystoreSecretKey()
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
             String(cipher.doFinal(cipherBytes), Charsets.UTF_8)

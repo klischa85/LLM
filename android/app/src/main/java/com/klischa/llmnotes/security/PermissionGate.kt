@@ -2,6 +2,7 @@ package com.klischa.llmnotes.security
 
 import java.io.File
 import java.security.MessageDigest
+import java.util.Locale
 
 /**
  * Память разрешений одного ViewModel. Session grant привязан к точному JSON
@@ -69,55 +70,39 @@ class PermissionGate {
     }
 
     companion object {
-        private val DD_REGEX = Regex(
-            "(^|[\\s;&|])(?:[^\\s;&|]*/)?dd(?:\\s|$)",
-            RegexOption.IGNORE_CASE
-        )
-        private val MKFS_REGEX = Regex(
-            "(^|[\\s;&|])(?:[^\\s;&|]*/)?mkfs(?:\\.[a-z0-9]+)?(?:\\s|$)",
-            RegexOption.IGNORE_CASE
-        )
-        private val FORMAT_REGEX = Regex(
-            "(^|[\\s;&|])(?:[^\\s;&|]*/)?format(?:\\.com)?(?:\\s|$)",
-            RegexOption.IGNORE_CASE
-        )
-        private val RM_REGEX = Regex(
-            "(^|[\\s;&|])(?:[^\\s;&|]*/)?rm\\s+([^;&|\\r\\n]*)",
-            RegexOption.IGNORE_CASE
-        )
-        private val ROOT_TARGET_REGEX = Regex(
-            "^(?:/{1,2}|/\\*|/sdcard/?|/sdcard/\\*|/storage/emulated/0/?|/storage/emulated/0/\\*|/\\*|~/?|~/\\*|\\.|\\.\\.|\\*)$",
-            RegexOption.IGNORE_CASE
+        /**
+         * В AUTO без подтверждения допускаются только простые read-only команды
+         * из этого allowlist. Всё остальное (rm, find -delete, sh -c, python -c,
+         * любые пайпы, подстановки, перенаправления, обфускация через ${IFS},
+         * обратные слеши, кавычки и т.п.) требует подтверждения — fail-closed.
+         */
+        private val SAFE_AUTO_COMMANDS = setOf(
+            "echo", "printf", "ls", "pwd", "cat", "head", "tail", "wc",
+            "grep", "egrep", "fgrep", "uname", "date", "whoami", "id",
+            "df", "du", "ps", "true", "false", "stat", "file", "which",
+            "uptime", "free", "getprop", "printenv"
         )
 
-        /** Консервативный blacklist: опасную команду нельзя скрыть session/folder grant. */
+        /** Символы shell-контроля/подстановки/кавычек: команда с ними не считается простой. */
+        private val SHELL_META_OR_QUOTE = Regex("""[;&|`$<>(){}\[\]\\*?~!#'"]""")
+
+        /**
+         * Консервативный blacklist-как-allowlist: true означает «требуется подтверждение
+         * каждый раз, grant не применяется». Неизвестные/составные shell-команды
+         * считаются опасными, потому что их нельзя надёжно разобрать без запуска shell.
+         */
         fun isDangerousTermuxCommand(command: String): Boolean {
-            if (command.isBlank()) return false
-            // Кавычки и обратные кавычки не должны позволять обойти проверку корневого rm.
-            val normalized = command.lowercase()
-                .replace("\"", "")
-                .replace("'", "")
-                .replace("`", "")
-                .replace("${'$'}{home}", "~")
-                .replace("${'$'}home", "~")
-            if (DD_REGEX.containsMatchIn(normalized) ||
-                MKFS_REGEX.containsMatchIn(normalized) ||
-                FORMAT_REGEX.containsMatchIn(normalized)
-            ) {
-                return true
-            }
+            val trimmed = command.trim()
+            if (trimmed.isEmpty()) return false
+            if (trimmed.contains('\n') || trimmed.contains('\r')) return true
+            if (SHELL_META_OR_QUOTE.containsMatchIn(trimmed)) return true
 
-            for (match in RM_REGEX.findAll(normalized)) {
-                val args = match.groupValues[2]
-                val tokens = args.split(Regex("\\s+")).filter { it.isNotBlank() }
-                val recursive = tokens.any { token ->
-                    val option = token.lowercase()
-                    option == "--recursive" || option.startsWith("--recursive=") ||
-                        (option.startsWith("-") && !option.startsWith("--") &&
-                            option.drop(1).any { it == 'r' })
-                }
-                if (recursive && tokens.any { ROOT_TARGET_REGEX.matches(it) }) return true
-            }
+            val tokens = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
+            val executable = tokens.firstOrNull() ?: return false
+            val baseName = executable.substringAfterLast('/').lowercase(Locale.US)
+            if (baseName !in SAFE_AUTO_COMMANDS) return true
+
+            // Простые read-only команды без управляющих символов и подстановок безопасны.
             return false
         }
     }

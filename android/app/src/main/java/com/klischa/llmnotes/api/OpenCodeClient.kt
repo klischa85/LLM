@@ -13,11 +13,12 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Каталог поддерживаемых провайдеров LLM (офлайн GGUF, бесплатные облачные тарифы,
- * ведущие коммерческие API и произвольный OpenAI-совместимый сервер).
+ * Каталог поддерживаемых облачных провайдеров LLM: бесплатные облачные тарифы,
+ * ведущие коммерческие API и произвольный OpenAI-совместимый сервер.
  *
- * Имена прежних значений enum (LOCAL_GGUF, DEEPSEEK, OPENROUTER, GROQ, OPENCODE_ZEN, OPENCODE_GO)
- * сохранены без изменений для 100% обратной совместимости настроек пользователей.
+ * Имена прежних значений enum (DEEPSEEK, OPENROUTER, GROQ, OPENCODE_ZEN, OPENCODE_GO)
+ * сохранены без изменений для обратной совместимости настроек пользователей.
+ * Устаревшее значение LOCAL_GGUF больше не поддерживается и мигрируется на облачного провайдера.
  */
 enum class LLMProviderType(
     val displayName: String,
@@ -33,19 +34,6 @@ enum class LLMProviderType(
     val requiresApiKey: Boolean = true,
     val isAnthropicNative: Boolean = false
 ) {
-    LOCAL_GGUF(
-        displayName = "Офлайн GGUF",
-        chipLabel = "📱 Офлайн",
-        baseUrl = "",
-        apiKeyUrl = "",
-        apiKeyUrlLabel = "",
-        hasFreeTier = true,
-        keyPlaceholder = "",
-        description = "Локальный автономный запуск GGUF-моделей на процессоре смартфона через llama.cpp — 100% бесплатно и без интернета.",
-        tip = "Скачивайте GGUF-модели кнопкой ⬇️ в верхней панели.",
-        supportsVision = false,
-        requiresApiKey = false
-    ),
     GEMINI(
         displayName = "Google Gemini (Free)",
         chipLabel = "💎 Gemini",
@@ -247,8 +235,8 @@ enum class LLMProviderType(
         apiKeyUrlLabel = "Любой OpenAI-совместимый URL",
         hasFreeTier = true,
         keyPlaceholder = "API-ключ (опционально для Ollama/LM Studio)",
-        description = "⚙️ Произвольный OpenAI-совместимый сервер: Together AI, Fireworks, SiliconFlow, Chutes, локальный Ollama / LM Studio в Wi-Fi сети или собственный прокси.",
-        tip = "💡 Укажите Base URL до /v1 (например http://192.168.1.10:11434/v1 для Ollama или https://api.together.xyz/v1).",
+        description = "⚙️ Произвольный OpenAI-совместимый сервер: Together AI, Fireworks, SiliconFlow, Chutes, собственный прокси или локальный Ollama / LM Studio на localhost.",
+        tip = "💡 Укажите Base URL до /v1: только HTTPS или HTTP для localhost/127.0.0.1 (например http://127.0.0.1:11434/v1 или https://api.together.xyz/v1).",
         supportsVision = true,
         requiresApiKey = false
     ),
@@ -270,21 +258,21 @@ enum class LLMProviderType(
 /**
  * Restores a saved cloud provider without inventing a default.
  *
- * LOCAL_GGUF remains in the enum only so old preference values can be read and
- * migrated. It is never returned as an active provider in stage C.
+ * The legacy LOCAL_GGUF value is not part of the enum anymore; it is handled
+ * only as an explicit migration input by [migrateProviderSelection].
  */
+internal const val LEGACY_LOCAL_PROVIDER_VALUE = "LOCAL_GGUF"
+
 internal fun providerFromSavedPreference(saved: String?): LLMProviderType? {
-    val provider = try {
+    return try {
         LLMProviderType.valueOf(saved?.trim()?.uppercase(Locale.US).orEmpty())
     } catch (_: Exception) {
-        return null
+        null
     }
-    return provider.takeUnless { it == LLMProviderType.LOCAL_GGUF }
 }
 
-/** Cloud providers only; the settings dialog never offers local GGUF. */
-internal fun providerChoices(): List<LLMProviderType> =
-    LLMProviderType.values().filter { it != LLMProviderType.LOCAL_GGUF }
+/** Cloud providers only; the settings dialog never offers local models. */
+internal fun providerChoices(): List<LLMProviderType> = LLMProviderType.values().toList()
 
 /**
  * Applies the stage-C migration policy without performing network I/O.
@@ -305,11 +293,11 @@ internal fun migrateProviderSelection(
     // Missing/corrupt values on a new or already migrated install must stay
     // unselected. Only an explicitly legacy LOCAL_GGUF value triggers fallback
     // to a previously configured cloud provider.
-    if (saved?.trim()?.equals(LLMProviderType.LOCAL_GGUF.name, ignoreCase = true) != true) {
+    if (saved?.trim()?.equals(LEGACY_LOCAL_PROVIDER_VALUE, ignoreCase = true) != true) {
         return null
     }
 
-    val configured = configuredCloudProviders.filter { it != LLMProviderType.LOCAL_GGUF }.distinct()
+    val configured = configuredCloudProviders.distinct()
     if (!lastCloudProvider.isNullOrBlank()) {
         // A stale or unknown last-used value is not evidence for another
         // provider. Ask the user instead of silently choosing a different API.
@@ -556,7 +544,6 @@ object OpenCodeClient {
 
     fun getDefaultModels(provider: LLMProviderType): List<String> {
         return when (provider) {
-            LLMProviderType.LOCAL_GGUF -> emptyList()
             LLMProviderType.DEEPSEEK_WEB -> emptyList()
             LLMProviderType.GEMINI -> GEMINI_DEFAULT_MODELS
             LLMProviderType.OPENROUTER -> OPENROUTER_DEFAULT_MODELS
@@ -582,8 +569,38 @@ object OpenCodeClient {
         return getDefaultModels(provider).firstOrNull() ?: ""
     }
 
+    private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1")
+
+    /**
+     * Returns null when [rawBaseUrl] is an acceptable custom OpenAI-compatible endpoint.
+     * HTTPS is required for every remote host; plain HTTP is allowed only for loopback
+     * servers so API keys are never sent in cleartext over a network.
+     */
+    fun customBaseUrlError(rawBaseUrl: String): String? {
+        val raw = rawBaseUrl.trim()
+        if (raw.isEmpty()) return "Укажите Base URL"
+        val uri = try {
+            java.net.URI(raw)
+        } catch (_: Exception) {
+            return "Некорректный Base URL"
+        }
+        val scheme = uri.scheme?.lowercase(Locale.US)
+        val host = uri.host?.lowercase(Locale.US)?.trimEnd('.')
+        if (host.isNullOrBlank()) return "Некорректный Base URL"
+        if (uri.userInfo != null) return "Base URL не должен содержать логин или пароль"
+        if (scheme == "https") return null
+        if (scheme == "http" && host in LOOPBACK_HOSTS) return null
+        return "Base URL должен использовать HTTPS (HTTP разрешён только для localhost/127.0.0.1)"
+    }
+
     fun resolveBaseUrl(provider: LLMProviderType, customBaseUrl: String = ""): String {
-        val raw = if (provider == LLMProviderType.CUSTOM_OPENAI) customBaseUrl.trim() else provider.baseUrl
+        val raw = if (provider == LLMProviderType.CUSTOM_OPENAI) {
+            val clean = customBaseUrl.trim()
+            if (clean.isEmpty() || customBaseUrlError(clean) != null) return ""
+            clean
+        } else {
+            provider.baseUrl
+        }
         return raw.trimEnd('/')
     }
 
@@ -597,7 +614,6 @@ object OpenCodeClient {
         model: String,
         customBaseUrl: String = ""
     ): Int {
-        if (provider == LLMProviderType.LOCAL_GGUF) return 4_096
         return reportedContextWindowTokens(provider, model, customBaseUrl)
             ?: reportedInputWindowTokens(provider, model, customBaseUrl)
             ?: DEFAULT_CONTEXT_WINDOW_TOKENS
@@ -644,7 +660,7 @@ object OpenCodeClient {
     ): Int? {
         val cachedWindow = reportedContextWindowTokens(provider, model, customBaseUrl)
             ?: reportedInputWindowTokens(provider, model, customBaseUrl)
-        if (provider == LLMProviderType.LOCAL_GGUF || provider == LLMProviderType.DEEPSEEK_WEB) {
+        if (provider == LLMProviderType.DEEPSEEK_WEB) {
             return cachedWindow
         }
         if (provider.requiresApiKey && apiKey.isBlank()) return cachedWindow
@@ -824,7 +840,6 @@ object OpenCodeClient {
         apiKey: String,
         customBaseUrl: String = ""
     ): List<String> {
-        if (provider == LLMProviderType.LOCAL_GGUF) return emptyList()
         // Веб-провайдер не имеет REST-каталога моделей: работаем через сайт
         if (provider == LLMProviderType.DEEPSEEK_WEB) return emptyList()
         if (provider.requiresApiKey && apiKey.isBlank()) return getDefaultModels(provider)
@@ -1124,7 +1139,12 @@ object OpenCodeClient {
     ): StreamCompletionResult {
         val base = resolveBaseUrl(provider, customBaseUrl)
         if (base.isBlank()) {
-            throw Exception("Не указан Base URL для ${provider.displayName}.")
+            val detail = if (provider == LLMProviderType.CUSTOM_OPENAI && customBaseUrl.isNotBlank()) {
+                customBaseUrlError(customBaseUrl) ?: "Некорректный Base URL."
+            } else {
+                "Не указан Base URL для ${provider.displayName}."
+            }
+            throw Exception(detail)
         }
         val endpoint = "$base/chat/completions"
         var conn: HttpURLConnection? = null
@@ -1305,7 +1325,7 @@ object OpenCodeClient {
                             continue
                         }
 
-                        outputTokenCount(chunkJson.optJSONObject("usage"))?.let {
+                        StreamResultPolicy.outputTokenCount(chunkJson.optJSONObject("usage"))?.let {
                             generatedTokenCount = it
                         }
 
@@ -1438,12 +1458,10 @@ object OpenCodeClient {
                 )
             }
 
-            if (generatedTokenCount == 0 &&
-                (receivedContentChars > 0 || receivedReasoningChars > 0 || nativeToolNames.isNotEmpty())
-            ) {
-                // A zero placeholder must never erase visible generated output.
-                generatedTokenCount = null
-            }
+            generatedTokenCount = StreamResultPolicy.normalizeGeneratedTokenCount(
+                generatedTokenCount,
+                receivedContentChars > 0 || receivedReasoningChars > 0 || nativeToolNames.isNotEmpty()
+            )
             return StreamCompletionResult(
                 finishReason = finishReason,
                 nativeToolCalls = assembledNativeCalls,
@@ -1634,13 +1652,9 @@ object OpenCodeClient {
                         continue
                     }
 
-                    val eventUsage = when (ev.optString("type")) {
-                        // message_start output_tokens is an initial zero placeholder;
-                        // message_delta carries the final output usage.
-                        "message_delta" -> ev.optJSONObject("usage")
-                        else -> null
+                    StreamResultPolicy.anthropicUsagePayload(ev)?.let { usage ->
+                        StreamResultPolicy.outputTokenCount(usage)?.let { generatedTokenCount = it }
                     }
-                    outputTokenCount(eventUsage)?.let { generatedTokenCount = it }
 
                     when (ev.optString("type")) {
                         "error" -> {
@@ -1751,11 +1765,10 @@ object OpenCodeClient {
                 finishReason = "tool_use"
             }
 
-            if (generatedTokenCount == 0 &&
-                (receivedContentChars > 0 || receivedReasoningChars > 0 || nativeToolNames.isNotEmpty())
-            ) {
-                generatedTokenCount = null
-            }
+            generatedTokenCount = StreamResultPolicy.normalizeGeneratedTokenCount(
+                generatedTokenCount,
+                receivedContentChars > 0 || receivedReasoningChars > 0 || nativeToolNames.isNotEmpty()
+            )
             return StreamCompletionResult(
                 finishReason = finishReason,
                 nativeToolCalls = assembledNativeCalls,
@@ -1766,19 +1779,6 @@ object OpenCodeClient {
         } finally {
             conn?.disconnect()
         }
-    }
-
-    /** Reads output usage without confusing it with prompt or total tokens. */
-    private fun outputTokenCount(usage: JSONObject?): Int? {
-        if (usage == null) return null
-        for (key in listOf("completion_tokens", "output_tokens")) {
-            val value = usage.opt(key)
-            if (value is Number) {
-                val count = value.toLong()
-                if (count in 0L..Int.MAX_VALUE.toLong()) return count.toInt()
-            }
-        }
-        return null
     }
 
     private fun extractCleanApiError(err: String): String {

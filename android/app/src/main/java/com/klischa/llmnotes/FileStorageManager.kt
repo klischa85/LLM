@@ -53,45 +53,82 @@ object FileStorageManager {
         return matches
     }
 
+    private val PROTECTED_RELATIVE_PREFIXES = listOf("Android/data", "Android/obb", "Android/media")
+
     /**
      * Разрешение относительного или абсолютного пути к файлу в память телефона.
+     *
+     * Чтение ограничено только общим внешним хранилищем (Download, Documents и т.п.):
+     * приватные каталоги приложений (/data/data/...), /proc, /system и чужие корни
+     * отклоняются. Это не даёт промпту или shared-intent прочитать внутренние БД/ключи.
      */
     fun resolveLocalFile(rawPath: String): File? {
+        val root = try {
+            Environment.getExternalStorageDirectory()?.canonicalFile
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        return resolveLocalFileInRoot(root, rawPath)
+    }
+
+    internal fun resolveLocalFileInRoot(root: File, rawPath: String): File? {
         val clean = rawPath.trim().removeSurrounding("\"", "\"").removeSurrounding("'", "'")
-        val direct = File(clean)
-        if (direct.exists() && direct.isFile && direct.canRead()) {
-            return direct
+        if (clean.isEmpty() || clean.contains('\u0000')) return null
+        val canonicalRoot = try {
+            root.canonicalFile
+        } catch (_: Exception) {
+            return null
         }
 
-        val extStorage = Environment.getExternalStorageDirectory()
-        if (clean.startsWith("/sdcard/")) {
-            val sub = clean.removePrefix("/sdcard/")
-            val f = File(extStorage, sub)
-            if (f.exists() && f.isFile && f.canRead()) return f
+        val candidates = mutableListOf<File>()
+        when {
+            clean.startsWith("/sdcard/", ignoreCase = true) -> {
+                candidates += File(canonicalRoot, clean.removePrefix("/sdcard/"))
+            }
+            clean.startsWith("/storage/emulated/0/", ignoreCase = true) -> {
+                // Некоторые прошивки/подменные пути могут не совпадать с canonical root.
+                candidates += File(canonicalRoot, clean.removePrefix("/storage/emulated/0/"))
+                candidates += File(clean)
+            }
+            clean.startsWith("/") -> {
+                // Любой другой абсолютный корень (/data, /proc, /system, чужие /storage/...) запрещён.
+                return null
+            }
+            else -> {
+                candidates += File(canonicalRoot, clean)
+                if (!clean.contains('/') && !clean.contains('\\')) {
+                    candidates += File(canonicalRoot, "Download/$clean")
+                }
+            }
         }
 
-        if (clean.startsWith("Download/", ignoreCase = true)) {
-            val sub = clean.substring("Download/".length)
-            val d = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            val f = File(d, sub)
-            if (f.exists() && f.isFile && f.canRead()) return f
+        for (candidate in candidates) {
+            val canonical = try {
+                candidate.canonicalFile
+            } catch (_: Exception) {
+                continue
+            }
+            if (!isWithinRoot(canonicalRoot, canonical)) continue
+            val relative = try {
+                canonical.relativeTo(canonicalRoot).invariantSeparatorsPath
+            } catch (_: Exception) {
+                continue
+            }
+            if (PROTECTED_RELATIVE_PREFIXES.any { prefix ->
+                    relative == prefix || relative.startsWith("$prefix/")
+                }
+            ) {
+                continue
+            }
+            if (canonical.isFile && canonical.canRead()) return canonical
         }
-
-        if (clean.startsWith("Documents/", ignoreCase = true)) {
-            val sub = clean.substring("Documents/".length)
-            val d = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
-            val f = File(d, sub)
-            if (f.exists() && f.isFile && f.canRead()) return f
-        }
-
-        // Поиск в Download по короткому имени (например "script.py")
-        if (!clean.contains("/") && !clean.contains("\\")) {
-            val d = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            val f = File(d, clean)
-            if (f.exists() && f.isFile && f.canRead()) return f
-        }
-
         return null
+    }
+
+    internal fun isWithinRoot(root: File, file: File): Boolean {
+        val rootPath = try { root.canonicalPath } catch (_: Exception) { root.absolutePath }
+        val filePath = try { file.canonicalPath } catch (_: Exception) { file.absolutePath }
+        return filePath != rootPath && filePath.startsWith("$rootPath${File.separator}")
     }
 
     /**

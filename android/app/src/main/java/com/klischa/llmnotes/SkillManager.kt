@@ -3,9 +3,12 @@ package com.klischa.llmnotes
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import com.klischa.llmnotes.security.NetworkPolicy
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
@@ -372,40 +375,51 @@ object SkillManager {
         val trimmed = inputUrl.trim()
         require(trimmed.isNotEmpty()) { "Укажите ссылку на SKILL.md или GitHub-репозиторий" }
 
-        val candidates = buildCandidateRawUrls(trimmed)
+        val candidates = buildCandidateRawUrls(trimmed).filter { requireAllowedSkillUrl(it) }
         var lastError = "Не удалось загрузить файл"
 
         for (candidate in candidates) {
             var conn: HttpURLConnection? = null
             try {
-                conn = (URL(candidate).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 12_000
-                    readTimeout = 15_000
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "LLMNotes-Android/1.4.5")
-                    setRequestProperty("Accept", "text/plain, text/markdown, */*")
+                var currentUrl = candidate
+                var redirects = 0
+                var responseCode: Int
+                while (true) {
+                    conn?.disconnect()
+                    val url = URL(currentUrl)
+                    requireAllowedSkillUrl(currentUrl)
+                    val activeConn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 12_000
+                        readTimeout = 15_000
+                        // Redirects are validated manually below so a public URL cannot
+                        // bounce the request to localhost/private networks.
+                        instanceFollowRedirects = false
+                        setRequestProperty("User-Agent", "LLMNotes-Android/1.4.5")
+                        setRequestProperty("Accept", "text/plain, text/markdown, */*")
+                    }
+                    conn = activeConn
+                    responseCode = activeConn.responseCode
+                    if (responseCode in listOf(301, 302, 303, 307, 308)) {
+                        if (++redirects > 4) {
+                            throw IllegalStateException("Слишком много редиректов ($candidate)")
+                        }
+                        val location = activeConn.getHeaderField("Location")
+                        if (location.isNullOrBlank()) {
+                            throw IllegalStateException("Редирект без Location ($candidate)")
+                        }
+                        currentUrl = URL(url, location).toString()
+                        continue
+                    }
+                    break
                 }
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    lastError = "HTTP $code ($candidate)"
+                if (responseCode !in 200..299) {
+                    lastError = "HTTP $responseCode ($candidate)"
                     continue
                 }
-                val bytes = conn.inputStream.use { input ->
-                    val out = java.io.ByteArrayOutputStream()
-                    val buf = ByteArray(8192)
-                    var total = 0
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        total += n
-                        if (total > MAX_REMOTE_SKILL_BYTES) {
-                            out.write(buf, 0, n - (total - MAX_REMOTE_SKILL_BYTES))
-                            break
-                        }
-                        out.write(buf, 0, n)
-                    }
-                    out.toByteArray()
+                val activeConn = conn ?: continue
+                val bytes = activeConn.inputStream.use { input ->
+                    readBoundedBytes(input, MAX_REMOTE_SKILL_BYTES)
                 }
                 val content = String(bytes, Charsets.UTF_8).trim()
                 if (content.isBlank()) {
@@ -495,8 +509,7 @@ object SkillManager {
      */
     fun importSkillFromUri(context: Context, uri: Uri, displayName: String? = null): AgentSkill {
         val text = context.contentResolver.openInputStream(uri)?.use { stream ->
-            val bytes = stream.readBytes()
-            String(bytes.take(MAX_REMOTE_SKILL_BYTES).toByteArray(), Charsets.UTF_8)
+            String(readBoundedBytes(stream, MAX_REMOTE_SKILL_BYTES), Charsets.UTF_8)
         } ?: throw IllegalStateException("Не удалось прочитать файл")
 
         require(text.isNotBlank()) { "Выбранный файл пуст" }
@@ -521,7 +534,6 @@ object SkillManager {
     fun resolveSkillsForPrompt(
         allSkills: List<AgentSkill>,
         userPrompt: String,
-        isLocalCompact: Boolean,
         includeEnabledSkills: Boolean = true
     ): ResolvedSkills {
         val active = linkedMapOf<String, AgentSkill>()
@@ -547,7 +559,7 @@ object SkillManager {
         val resolvedList = active.values.toList()
         if (resolvedList.isEmpty()) return ResolvedSkills("", emptyList(), cleanedPrompt)
 
-        val maxTotalChars = if (isLocalCompact) 2400 else 10_000
+        val maxTotalChars = 10_000
         val sb = StringBuilder()
         sb.append("[ПОДКЛЮЧЁННЫЕ СКИЛЛЫ (SKILLS)]\n")
         sb.append("Следуй инструкциям активных скиллов при выполнении задачи пользователя:\n")
@@ -563,6 +575,35 @@ object SkillManager {
             sb.append(block)
         }
         return ResolvedSkills(sb.toString().trim(), resolvedList, cleanedPrompt)
+    }
+
+    internal fun readBoundedBytes(stream: InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (total < maxBytes) {
+            val toRead = minOf(buf.size, maxBytes - total)
+            val n = stream.read(buf, 0, toRead)
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
+
+    private fun requireAllowedSkillUrl(rawUrl: String): Boolean {
+        require(NetworkPolicy.isHttpsPublicUrl(rawUrl)) {
+            "Ссылка на скилл должна использовать HTTPS и публичный хост (не localhost/частную сеть)"
+        }
+        val host = try {
+            URL(rawUrl).host
+        } catch (_: Exception) {
+            null
+        }
+        require(!host.isNullOrBlank() && NetworkPolicy.resolvesToPublicAddress(host)) {
+            "Хост ссылки на скилл не разрешается в публичный адрес"
+        }
+        return true
     }
 
     private fun buildCandidateRawUrls(rawInput: String): List<String> {

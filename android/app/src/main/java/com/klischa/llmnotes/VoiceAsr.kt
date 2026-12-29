@@ -28,8 +28,8 @@ object VoiceAsr {
 
     init {
         isLibraryLoaded = try {
-            System.loadLibrary("llama-android")
-            Log.i(TAG, "Нативная библиотека llama-android загружена")
+            System.loadLibrary("native-android")
+            Log.i(TAG, "Нативная библиотека native-android загружена")
             true
         } catch (e: UnsatisfiedLinkError) {
             lastError = "Не удалось загрузить библиотеку: ${e.message}"

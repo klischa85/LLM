@@ -12,6 +12,7 @@ llama.cpp/
 
 # Android / Gradle
 .gradle/
+.cxx/
 build/
 app/build/
 *.apk

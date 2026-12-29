@@ -19,6 +19,13 @@ import com.klischa.llmnotes.web.DeepSeekWebBridge
 import com.klischa.llmnotes.web.DeepSeekWebController
 
 /**
+ * The hidden WebView must remain barely visible to the renderer. alpha=0f
+ * caused Chrome to throttle painting and left the DeepSeek SPA as an empty
+ * shell (textLen ~61), while 0.01f is visually imperceptible and keeps it live.
+ */
+internal const val DEEPSEEK_HIDDEN_HOST_ALPHA = 0.01f
+
+/**
  * Невидимый фоновый WebView веб-чата DeepSeek.
  *
  * Зачем: раньше каждое сообщение при провайдере DEEPSEEK_WEB открывало
@@ -60,7 +67,7 @@ fun DeepSeekHiddenHost() {
             // отрисовку таких View, и SPA DeepSeek оставался пустым каркасом
             // (textLen 61-62 в логах 1.4.15). 0.01f визуально неразличимо,
             // но окно остаётся «видимым» и рисуется полноценно.
-            .alpha(0.01f),
+            .alpha(DEEPSEEK_HIDDEN_HOST_ALPHA),
         factory = { ctx ->
             WebView(ctx.applicationContext).also { web ->
                 controller.configure(web)

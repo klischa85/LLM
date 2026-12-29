@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.util.Locale
 import com.klischa.llmnotes.browser.BrowserUiState
 import com.klischa.llmnotes.LLMViewModel
 import com.klischa.llmnotes.SystemPromptPreset
@@ -47,7 +48,6 @@ fun DeviceStatusStrip(uiState: UiState) {
                             .background(
                                 when {
                                     uiState.isReadyToChat -> Color(0xFF4CAF50)
-                                    uiState.isLoadingModel -> Color(0xFF2196F3)
                                     else -> Color(0xFFFF9800)
                                 },
                                 shape = CircleShape
@@ -77,19 +77,14 @@ fun DeviceStatusStrip(uiState: UiState) {
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
                         text = if (uiState.tokensPerSecond > 0.0f) {
-                            "~${String.format("%.1f", uiState.tokensPerSecond)} tok/s"
+                            "~${String.format(Locale.US, "%.1f", uiState.tokensPerSecond)} tok/s"
                         } else {
-                            "${String.format("%.1f", uiState.tokensPerSecond)} tok/s"
+                            "${String.format(Locale.US, "%.1f", uiState.tokensPerSecond)} tok/s"
                         },
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
-            }
-
-            if (uiState.isLoadingModel) {
-                Spacer(modifier = Modifier.height(4.dp))
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
 
             if (uiState.statusMessage.isNotBlank()) {

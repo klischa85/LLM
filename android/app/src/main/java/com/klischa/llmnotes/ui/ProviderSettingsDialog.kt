@@ -67,10 +67,14 @@ fun ProviderSettingsDialog(
         if (!uiState.providerSelected) return
         val trimmed = apiKeyDraft.trim()
         if (trimmed.isNotEmpty()) {
-            viewModel.saveProviderApiKey(trimmed, provider)
-            apiKeyDraft = ""
-            isEditingKey = false
-            Toast.makeText(context, "🔒 API-ключ зашифрован и скрыт", Toast.LENGTH_SHORT).show()
+            val saved = viewModel.saveProviderApiKey(trimmed, provider)
+            if (saved) {
+                apiKeyDraft = ""
+                isEditingKey = false
+                Toast.makeText(context, "🔒 API-ключ зашифрован и скрыт", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "Не удалось сохранить ключ в Android Keystore", Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -192,7 +196,7 @@ fun ProviderSettingsDialog(
                     }
                 }
 
-                if (uiState.providerSelected && provider != LLMProviderType.LOCAL_GGUF) {
+                if (uiState.providerSelected) {
                     // Карточка провайдера + кнопка перехода на страницу получения API-ключа прямо в браузере
                     Card(
                         colors = CardDefaults.cardColors(
@@ -259,7 +263,7 @@ fun ProviderSettingsDialog(
                             value = uiState.customBaseUrl,
                             onValueChange = { viewModel.setCustomBaseUrl(it) },
                             label = { Text("Base URL (OpenAI-совместимый) *", fontSize = 11.sp) },
-                            placeholder = { Text("https://api.together.xyz/v1 или http://192.168.1.5:11434/v1", fontSize = 11.sp) },
+                            placeholder = { Text("https://api.together.xyz/v1 (HTTP только для localhost)", fontSize = 11.sp) },
                             singleLine = true,
                             textStyle = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.fillMaxWidth(),

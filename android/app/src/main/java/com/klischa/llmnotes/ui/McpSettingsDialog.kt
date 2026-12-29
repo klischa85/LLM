@@ -62,10 +62,26 @@ fun McpSettingsDialog(onDismiss: () -> Unit) {
 
                 Button(
                     onClick = {
-                        val valid = name.isNotBlank() && if (transport == "http") endpoint.startsWith("https://") || endpoint.startsWith("http://127.0.0.1") || endpoint.startsWith("http://localhost") else command.isNotBlank()
-                        if (!valid) { status = "Проверьте имя и URL/команду сервера."; return@Button }
+                        val valid = name.isNotBlank() && if (transport == "http") {
+                            McpManager.isValidHttpEndpoint(endpoint)
+                        } else {
+                            command.isNotBlank()
+                        }
+                        if (!valid) {
+                            status = if (transport == "http") {
+                                "Проверьте имя и URL: только HTTPS или HTTP на localhost/127.0.0.1."
+                            } else {
+                                "Проверьте имя и команду сервера."
+                            }
+                            return@Button
+                        }
                         val server = McpServer(UUID.randomUUID().toString().take(8), name.trim(), transport, endpoint.trim(), command.trim(), workdir.trim())
-                        McpManager.saveServer(context, server, token)
+                        try {
+                            McpManager.saveServer(context, server, token)
+                        } catch (e: Exception) {
+                            status = "Не удалось защитить токен: ${e.message ?: "Android Keystore недоступен"}"
+                            return@Button
+                        }
                         servers = McpManager.listServers(context)
                         name = ""; endpoint = ""; token = ""; command = ""
                         status = "Сервер сохранён. Нажмите «Проверить» для запроса tools/list."

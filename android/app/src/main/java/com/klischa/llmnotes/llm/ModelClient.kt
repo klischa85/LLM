@@ -58,7 +58,6 @@ data class ModelStreamResult(
  * Значения по умолчанию — облачный OpenAI-совместимый клиент.
  */
 data class ModelCapabilities(
-    val isLocal: Boolean = false,
     val supportsNativeToolCalls: Boolean = true,
     val supportsLengthContinuation: Boolean = true,
     val summarizeOnStepLimit: Boolean = true,
@@ -75,7 +74,6 @@ data class ModelCapabilities(
     val contextWindowMetadataKnown: Boolean = false,
     /** Legacy reserve for non-V2 contours; V2 computes its own reserve/output limit. */
     val reservedOutputTokens: Int = 8_192,
-    val compactSkills: Boolean = false,
     val observationMaxChars: Int? = null,
     val malformedAnswerPreviewChars: Int = 400,
     val notifyObservationStep: Boolean = true,
@@ -134,28 +132,5 @@ data class RecoveryPrompts(
                 "Достигнут лимит шагов агента ($maxSteps). Не вызывай больше инструменты — кратко подведи итог выполненных действий и укажи, что осталось сделать, на русском языке."
             }
         )
-
-        fun local(): RecoveryPrompts = RecoveryPrompts(
-            malformed = { reason ->
-                "Ошибка формата <tool_call> (${reason ?: "некорректный JSON"}). " +
-                    "Повтори вызов инструмента в валидном JSON: <tool_call>{\"tool\": \"...\", \"args\": {...}}</tool_call>."
-            },
-            blank = {
-                "Дай итоговый ответ пользователю на русском языке или вызови инструмент через <tool_call>."
-            },
-            malformedStatus = { "Агент исправляет формат команды..." },
-            blankStatus = "Агент продолжает после рассуждения...",
-            observationSuffix = "Продолжи задачу или ответь пользователю на русском языке.",
-            lengthContinuationPrompt =
-                "Твой ответ оборвался из-за лимита длины. Продолжи строго с того места, где остановился, не повторяя уже написанное.",
-            stepLimitPrompt = { maxSteps ->
-                "Достигнут лимит шагов агента ($maxSteps). Не вызывай больше инструменты — кратко подведи итог выполненных действий и укажи, что осталось сделать, на русском языке."
-            }
-        )
     }
-}
-
-/** Stage C keeps native sources for future work, but local inference is off. */
-object LLMFlags {
-    const val LOCAL_GGUF_ENABLED: Boolean = false
 }

@@ -1,7 +1,25 @@
+import io.gitlab.arturbosch.detekt.Detekt
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.serialization")
+    id("io.gitlab.arturbosch.detekt")
+}
+
+detekt {
+    buildUponDefaultConfig = false
+    config.setFrom(files("$rootDir/config/detekt/detekt.yml"))
+    source.setFrom(files("src/main/java", "src/test/java"))
+}
+
+tasks.withType<Detekt>().configureEach {
+    jvmTarget = "17"
+    reports {
+        html.required.set(true)
+        xml.required.set(true)
+        txt.required.set(true)
+    }
 }
 
 android {
@@ -13,8 +31,8 @@ android {
         applicationId = "com.klischa.llmnotes"
         minSdk = 26
         targetSdk = 34
-        versionCode = 60
-        versionName = "2.4.6"
+        versionCode = 61
+        versionName = "2.4.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -96,7 +114,6 @@ android {
 
     buildFeatures {
         compose = true
-        prefab = true
     }
 
     composeOptions {
@@ -113,6 +130,40 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+
+    lint {
+        abortOnError = true
+        warningsAsErrors = true
+        // Intentional architecture/domain warnings documented by lint on this app:
+        // scoped storage/Termux paths, hardcoded Russian UI strings, dependency
+        // update notices, and SharedPreferences.commit() for key-store durability.
+        disable += setOf(
+            "SdCardPath",
+            "UnusedResources",
+            "GradleDependency",
+            "HardcodedText",
+            "ApplySharedPref",
+            "StaticFieldLeak",
+            "AutoboxingStateCreation",
+            "TypographyEllipsis",
+            "UnusedAttribute",
+            "SelectedPhotoAccess",
+            "ObsoleteSdkInt",
+            "SmallSp",
+            "ScopedStorage",
+            "HardwareIds",
+            "DataExtractionRules",
+            "UsableSpace"
+        )
+    }
+
+    testOptions {
+        unitTests {
+            // JVM unit tests call production code that touches android.util.Log;
+            // return default values instead of throwing "not mocked".
+            isReturnDefaultValues = true
         }
     }
 }

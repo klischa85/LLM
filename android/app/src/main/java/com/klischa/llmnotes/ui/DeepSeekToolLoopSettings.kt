@@ -44,8 +44,7 @@ fun buildDeepSeekSystemPrefix(
     val skillsBlock = if (skillsEnabled) {
         SkillManager.resolveSkillsForPrompt(
             allSkills = skills,
-            userPrompt = userPrompt,
-            isLocalCompact = false
+            userPrompt = userPrompt
         ).systemBlock.trim()
     } else ""
     return buildString {

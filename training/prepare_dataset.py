@@ -205,7 +205,7 @@ def main():
     # Проверка длины токенов
     print(f"Инициализация токенизатора {args.tokenizer_name} для проверки длины...")
     try:
-        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name)
     except Exception:
         tokenizer = None
         print("Токенизатор оффлайн — пропускаем точную проверку токенов.")

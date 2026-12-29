@@ -434,7 +434,13 @@ fun ChatScreen(
                     termuxStatus = uiState.termuxStatus,
                     searchEngine = uiState.browserSearchEngine,
                     executionMode = uiState.executionMode
-                )
+                ),
+                pendingToolApproval = uiState.pendingToolApproval,
+                onApproveTool = { viewModel.approveToolCall() },
+                onDenyTool = { viewModel.denyToolCall() },
+                onApproveToolSession = { viewModel.approveToolCallForSession() },
+                onApproveToolFolder = { viewModel.approveToolCallForFolder() },
+                confirmTool = { call -> viewModel.confirmToolCall(call) }
             )
         }
     }

@@ -16,10 +16,11 @@ import android.webkit.DownloadListener
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
-import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.klischa.llmnotes.security.NetworkPolicy
 import android.widget.FrameLayout
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -38,6 +39,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -219,7 +221,7 @@ object AgentBrowserEngine {
         settings.allowContentAccess = false
         settings.javaScriptCanOpenWindowsAutomatically = false
         settings.setSupportMultipleWindows(false)
-        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.userAgentString = if (current.desktopMode) DESKTOP_UA else MOBILE_UA
         settings.cacheMode = if (current.incognitoMode) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
 
@@ -229,13 +231,43 @@ object AgentBrowserEngine {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val targetUri = request?.url ?: return false
                 val scheme = targetUri.scheme?.lowercase(Locale.US).orEmpty()
-                // Разрешаем только безопасные веб-схемы внутри браузера агента
-                if (scheme == "http" || scheme == "https" || scheme == "about") {
-                    return false
+                // Разрешаем только публичные веб-схемы; localhost/private IP — SSRF.
+                if (scheme == "about") return false
+                if (scheme != "http" && scheme != "https") {
+                    Log.w(TAG, "Заблокирован переход по небезопасной схеме: $targetUri")
+                    _state.update { it.copy(lastError = "Заблокирована внешняя схема: $scheme://") }
+                    return true
                 }
-                Log.w(TAG, "Заблокирован переход по небезопасной схеме: $targetUri")
-                _state.update { it.copy(lastError = "Заблокирована внешняя схема: $scheme://") }
-                return true
+                if (!NetworkPolicy.isPublicHttpUrl(targetUri.toString()) ||
+                    !NetworkPolicy.resolvesToPublicAddress(targetUri.host.orEmpty())
+                ) {
+                    Log.w(TAG, "Заблокирован переход к локальному/частному адресу: ${targetUri.host}")
+                    _state.update { it.copy(lastError = "Локальные и частные адреса заблокированы") }
+                    return true
+                }
+                return false
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val uri = request?.url ?: return null
+                val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+                if (scheme == "about" || scheme == "data" || scheme == "blob") return null
+                val publicUri = NetworkPolicy.isPublicHttpUrl(uri.toString()) &&
+                    NetworkPolicy.resolvesToPublicAddress(uri.host.orEmpty())
+                if (!publicUri) {
+                    return WebResourceResponse(
+                        "text/plain",
+                        "utf-8",
+                        403,
+                        "Forbidden",
+                        emptyMap(),
+                        ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+                return null
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -388,7 +420,10 @@ object AgentBrowserEngine {
     private fun applyCookiePolicy(webView: WebView?, incognito: Boolean) {
         try {
             val cm = CookieManager.getInstance()
-            cm.setAcceptCookie(!incognito)
+            // CookieManager — процесс-глобальный singleton. Не отключаем cookie глобально:
+            // это ломало бы сессию скрытого DeepSeek WebView. Инкогнито ограничиваем
+            // third-party cookies и политикой кэша, точечно очищая свои данные ниже.
+            cm.setAcceptCookie(true)
             if (webView != null) {
                 cm.setAcceptThirdPartyCookies(webView, !incognito)
             }
@@ -448,9 +483,25 @@ object AgentBrowserEngine {
     private fun clearCookiesOnly() {
         try {
             val cm = CookieManager.getInstance()
-            cm.removeAllCookies(null)
-            cm.flush()
-            WebStorage.getInstance().deleteAllData()
+            // Сохраняем сессию DeepSeek Web: глобальный removeAllCookies не должен
+            // разлогинивать другой WebView этого же приложения. WebStorage не чистим.
+            val preserved = listOf(
+                "https://chat.deepseek.com",
+                "https://deepseek.com",
+                "https://www.deepseek.com"
+            ).associateWith { url ->
+                runCatching { cm.getCookie(url) }.getOrNull().orEmpty()
+            }
+            cm.removeAllCookies {
+                try {
+                    preserved.forEach { (url, value) ->
+                        if (value.isNotBlank()) cm.setCookie(url, value)
+                    }
+                    cm.flush()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Ошибка восстановления cookies DeepSeek: ${e.message}")
+                }
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Ошибка очистки кук: ${e.message}")
         }
@@ -2087,7 +2138,7 @@ object AgentBrowserEngine {
     // Нормализация и валидация URL
     // =========================================================================
 
-    fun normalizeStrictWebUrl(raw: String?): String? {
+    fun normalizeStrictWebUrl(raw: String?, checkDns: Boolean = true): String? {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return null
         val lower = trimmed.lowercase(Locale.US)
@@ -2103,6 +2154,10 @@ object AgentBrowserEngine {
         val uri = try { Uri.parse(withScheme) } catch (_: Exception) { return null }
         val host = uri.host
         if (host.isNullOrBlank()) return null
+        val scheme = uri.scheme?.lowercase(Locale.US)
+        if (scheme != "http" && scheme != "https") return null
+        if (!NetworkPolicy.isPublicHttpUrl(withScheme)) return null
+        if (checkDns && !NetworkPolicy.resolvesToPublicAddress(host)) return null
         return withScheme
     }
 

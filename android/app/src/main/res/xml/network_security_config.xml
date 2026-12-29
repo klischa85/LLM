@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- HTTPS обязателен для всех удалённых хостов. -->
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- Исключение только для loopback-серверов разработчика (Ollama/LM Studio на устройстве). -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>

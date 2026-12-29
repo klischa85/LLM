@@ -33,7 +33,6 @@ def main():
         args.base_model_id,
         torch_dtype=torch_dtype,
         device_map=args.device,
-        trust_remote_code=True,
         low_cpu_mem_usage=True
     )
 
@@ -44,7 +43,7 @@ def main():
     merged_model = model.merge_and_unload()
 
     logger.info(f"Загрузка токенизатора из {args.lora_path}...")
-    tokenizer = AutoTokenizer.from_pretrained(args.lora_path, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.lora_path)
 
     logger.info(f"Сохранение объединенной модели в {args.output_dir}...")
     os.makedirs(args.output_dir, exist_ok=True)

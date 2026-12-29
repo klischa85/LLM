@@ -148,7 +148,6 @@ def main():
     logger.info(f"Загрузка токенизатора для {args.model_id}...")
     tokenizer = AutoTokenizer.from_pretrained(
         args.model_id,
-        trust_remote_code=True,
         use_fast=True
     )
     if tokenizer.pad_token is None:
@@ -173,15 +172,13 @@ def main():
         model = AutoModelForCausalLM.from_pretrained(
             args.model_id,
             torch_dtype=torch.float32,
-            trust_remote_code=True
         )
     else:
         model = AutoModelForCausalLM.from_pretrained(
             args.model_id,
             quantization_config=bnb_config,
             device_map=device_map,
-            trust_remote_code=True,
-            torch_dtype=compute_dtype
+                torch_dtype=compute_dtype
         )
         # Подготовка модели к k-bit обучению (замораживание весов, cast layer norm в fp32)
         model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)

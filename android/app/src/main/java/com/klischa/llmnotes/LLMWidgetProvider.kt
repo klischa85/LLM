@@ -7,7 +7,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.widget.RemoteViews
-import com.klischa.llmnotes.api.LLMProviderType
 
 /**
  * Виджет для рабочего стола Android.
@@ -51,7 +50,11 @@ class LLMWidgetProvider : AppWidgetProvider() {
             // never displayed after stage C. Cloud labels remain unchanged.
             views.setTextViewText(
                 R.id.widget_model_badge,
-                displayModelLabel(context, modelName)
+                resolveWidgetModelLabel(
+                    context.getSharedPreferences("llm_app_prefs", Context.MODE_PRIVATE)
+                        .getString("provider_type", null),
+                    modelName
+                )
             )
 
             // Отображение последнего ответа
@@ -84,17 +87,7 @@ class LLMWidgetProvider : AppWidgetProvider() {
 
         internal fun displayModelLabel(context: Context, modelName: String?): String {
             val appPrefs = context.getSharedPreferences("llm_app_prefs", Context.MODE_PRIVATE)
-            val savedProvider = appPrefs.getString("provider_type", null)
-            val legacyLocalLabel = modelName?.let {
-                it.contains("GGUF", ignoreCase = true) || it.contains("Офлайн", ignoreCase = true)
-            } == true
-            return if (savedProvider == LLMProviderType.LOCAL_GGUF.name ||
-                modelName.isNullOrBlank() || legacyLocalLabel
-            ) {
-                "Провайдер не выбран"
-            } else {
-                modelName.orEmpty()
-            }
+            return resolveWidgetModelLabel(appPrefs.getString("provider_type", null), modelName)
         }
 
         /**
@@ -125,5 +118,24 @@ class LLMWidgetProvider : AppWidgetProvider() {
                 updateAppWidget(context, appWidgetManager, widgetId, response, displayModel)
             }
         }
+    }
+}
+
+private const val LEGACY_LOCAL_WIDGET_LABEL = "Провайдер не выбран"
+
+/**
+ * Pure widget-label policy: legacy local GGUF labels must never leak into the
+ * cloud-only UI after stage C, while valid cloud model names stay unchanged.
+ */
+internal fun resolveWidgetModelLabel(savedProvider: String?, modelName: String?): String {
+    val legacyLocalLabel = modelName?.let {
+        it.contains("GGUF", ignoreCase = true) || it.contains("Офлайн", ignoreCase = true)
+    } == true
+    return if (savedProvider?.trim()?.equals("LOCAL_GGUF", ignoreCase = true) == true ||
+        modelName.isNullOrBlank() || legacyLocalLabel
+    ) {
+        LEGACY_LOCAL_WIDGET_LABEL
+    } else {
+        modelName.orEmpty()
     }
 }

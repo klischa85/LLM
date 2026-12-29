@@ -40,7 +40,6 @@ class OpenAiCompatibleClient(
         contextOutputTokens = outputTokens,
         contextWindowMetadataKnown = contextWindowMetadataKnown,
         reservedOutputTokens = reservedOutputTokens,
-        isLocal = false,
         // Cloud transports advertise native tools where supported. A provider
         // rejection falls back to the existing textual protocol.
         supportsNativeToolCalls = true,
@@ -48,7 +47,6 @@ class OpenAiCompatibleClient(
         summarizeOnStepLimit = true,
         supportsVision = provider.supportsVision,
         historyLimit = 10,
-        compactSkills = false,
         observationMaxChars = null,
         malformedAnswerPreviewChars = 400,
         notifyObservationStep = true,

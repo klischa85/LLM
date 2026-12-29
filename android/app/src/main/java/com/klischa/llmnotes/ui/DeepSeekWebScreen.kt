@@ -20,6 +20,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.klischa.llmnotes.AgentToolCall
+import com.klischa.llmnotes.PendingToolApproval
 import com.klischa.llmnotes.agent.AgentExecutionMode
 import com.klischa.llmnotes.web.DeepSeekWebBridge
 import com.klischa.llmnotes.web.DeepSeekWebController
@@ -50,7 +52,13 @@ fun DeepSeekWebScreen(
     executionMode: AgentExecutionMode = AgentExecutionMode.BUILD,
     systemPrefix: String = "",
     onToolLoopFailure: (String) -> Unit = {},
-    onReturnToChat: () -> Unit = {}
+    onReturnToChat: () -> Unit = {},
+    pendingToolApproval: PendingToolApproval? = null,
+    onApproveTool: () -> Unit = {},
+    onDenyTool: () -> Unit = {},
+    onApproveToolSession: () -> Unit = {},
+    onApproveToolFolder: () -> Unit = {},
+    confirmTool: suspend (AgentToolCall) -> Boolean = { false }
 ) {
     val context = LocalContext.current
     val controller = remember { DeepSeekWebController(context.applicationContext) }
@@ -134,7 +142,8 @@ fun DeepSeekWebScreen(
                         cancelRequested || executionModeState.value == AgentExecutionMode.PLAN
                     },
                     onStatus = { statusText = it },
-                    onPartial = { partialText = it }
+                    onPartial = { partialText = it },
+                    confirmTool = confirmTool
                 )
             } catch (t: Throwable) {
                 DeepSeekWebController.ToolLoopOutcome(
@@ -350,6 +359,22 @@ fun DeepSeekWebScreen(
                         runCatching { view.destroy() }
                     }
                 )
+
+                pendingToolApproval?.let { approval ->
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                    ) {
+                        ToolApprovalCard(
+                            approval = approval,
+                            onApprove = onApproveTool,
+                            onDeny = onDenyTool,
+                            onApproveSession = onApproveToolSession,
+                            onApproveFolder = onApproveToolFolder
+                        )
+                    }
+                }
 
                 val problem = pageProblem
                 if (problem != null) {

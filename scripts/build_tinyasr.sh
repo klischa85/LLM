@@ -12,7 +12,8 @@ case "$ABI" in
 esac
 
 TINYASR_REPO="${TINYASR_REPO:-https://github.com/klischa85/tinyasr.git}"
-TINYASR_REF="${TINYASR_REF:-main}"
+# Pinned commit: do not execute mutable upstream branches in CI/release builds.
+TINYASR_REF="${TINYASR_REF:-39021c5372df3d311c9968583c60331e03ab097b}"
 DEST="$(cd "$(dirname "$0")/.." && pwd)/android/app/src/main/cpp/third_party/tinyasr"
 WORK="${RUNNER_TEMP:-/tmp}/tinyasr-build"
 
@@ -20,7 +21,10 @@ WORK="${RUNNER_TEMP:-/tmp}/tinyasr-build"
 
 echo "== tinyasr: $TINYASR_REF -> $TARGET (ABI $ABI) =="
 rm -rf "$WORK" && mkdir -p "$WORK" && cd "$WORK"
-git clone --depth 1 --branch "$TINYASR_REF" "$TINYASR_REPO" src
+git init src
+git -C src remote add origin "$TINYASR_REPO"
+git -C src fetch --depth 1 origin "$TINYASR_REF"
+git -C src checkout --detach FETCH_HEAD
 cd src
 
 rustup target add "$TARGET"

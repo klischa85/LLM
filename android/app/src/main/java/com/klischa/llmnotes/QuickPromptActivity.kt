@@ -149,7 +149,8 @@ fun QuickPromptDialogContent(
     val keyMasks = SecureKeyStore.getAllKeyMasks(context)
     val configuredCloudProviders = providerChoices().filter { candidate ->
         when (candidate) {
-            LLMProviderType.CUSTOM_OPENAI -> customBaseUrl.isNotBlank()
+            LLMProviderType.CUSTOM_OPENAI ->
+                customBaseUrl.isNotBlank() && OpenCodeClient.customBaseUrlError(customBaseUrl) == null
             LLMProviderType.DEEPSEEK_WEB -> runCatching {
                 DeepSeekWebController(context.applicationContext).isLoggedIn()
             }.getOrDefault(false)
@@ -409,7 +410,9 @@ fun QuickPromptDialogContent(
 
                         val currentAttached = attachedDoc
                         if (inputText.isBlank() && currentAttached == null) return@Button
-                        if (provider == LLMProviderType.CUSTOM_OPENAI && customBaseUrl.isBlank()) {
+                        if (provider == LLMProviderType.CUSTOM_OPENAI &&
+                            (customBaseUrl.isBlank() || OpenCodeClient.customBaseUrlError(customBaseUrl) != null)
+                        ) {
                             Toast.makeText(context, "Укажите Base URL для Custom API в настройках приложения", Toast.LENGTH_LONG).show()
                             return@Button
                         }

@@ -19,8 +19,7 @@ class SkillManagerPromptTest {
     fun `default keeps automatic enabled skills for existing callers`() {
         val result = SkillManager.resolveSkillsForPrompt(
             allSkills = listOf(skill("file", "file-organizer", enabled = true)),
-            userPrompt = "hello",
-            isLocalCompact = true
+            userPrompt = "hello"
         )
 
         assertEquals(listOf("file"), result.activeSkills.map { it.id })
@@ -28,11 +27,10 @@ class SkillManagerPromptTest {
     }
 
     @Test
-    fun `disabled automatic skills leave ordinary local prompt clean`() {
+    fun `disabled automatic skills leave ordinary prompt clean`() {
         val result = SkillManager.resolveSkillsForPrompt(
             allSkills = listOf(skill("file", "file-organizer", enabled = true)),
             userPrompt = "hello",
-            isLocalCompact = true,
             includeEnabledSkills = false
         )
 
@@ -49,7 +47,6 @@ class SkillManagerPromptTest {
                 skill("other", "other-skill", enabled = true)
             ),
             userPrompt = "/file-organizer sort downloads",
-            isLocalCompact = true,
             includeEnabledSkills = false
         )
 
@@ -57,5 +54,32 @@ class SkillManagerPromptTest {
         assertEquals(listOf("file"), result.activeSkills.map { it.id })
         assertTrue(result.systemBlock.contains("/file-organizer"))
         assertTrue(!result.systemBlock.contains("/other-skill"))
+    }
+
+    @Test
+    fun `unknown explicit slug leaves prompt untouched and automatic skills disabled`() {
+        val result = SkillManager.resolveSkillsForPrompt(
+            allSkills = listOf(skill("file", "file-organizer", enabled = true)),
+            userPrompt = "/missing keep this",
+            includeEnabledSkills = false
+        )
+        assertEquals("/missing keep this", result.cleanedPrompt)
+        assertTrue(result.systemBlock.isEmpty())
+        assertTrue(result.activeSkills.isEmpty())
+    }
+
+    @Test
+    fun `huge skill block is bounded and keeps explicit skill`() {
+        val huge = skill("huge", "huge-skill", enabled = false).copy(
+            instructions = "x".repeat(10_000)
+        )
+        val result = SkillManager.resolveSkillsForPrompt(
+            allSkills = listOf(huge),
+            userPrompt = "/huge-skill do it",
+            includeEnabledSkills = false
+        )
+        assertTrue(result.systemBlock.length <= 10_050)
+        assertTrue(result.systemBlock.contains("сокращён") || result.systemBlock.contains("huge-skill"))
+        assertEquals("do it", result.cleanedPrompt)
     }
 }

@@ -1,5 +1,3 @@
 # ProGuard rules for LLMNotes
--keep class com.klischa.llmnotes.LlamaBridge { *; }
--keepclassmembers class com.klischa.llmnotes.LlamaBridge {
-    public *;
-}
+# Native speech bridge (tinyasr) is called from VoiceAsr via JNI.
+-keep class com.klischa.llmnotes.VoiceAsr { *; }

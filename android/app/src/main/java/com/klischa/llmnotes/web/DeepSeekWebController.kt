@@ -10,16 +10,19 @@ import android.webkit.WebSettings
 import android.util.Log
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.klischa.llmnotes.AgentToolCall
 import com.klischa.llmnotes.AgentTools
 import com.klischa.llmnotes.agent.AgentExecutionMode
 import com.klischa.llmnotes.agent.ContextBuilder
 import com.klischa.llmnotes.agent.TextToolProtocol
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.util.Locale
 import kotlin.coroutines.resume
 
 /**
@@ -38,12 +41,13 @@ class DeepSeekWebController(private val appContext: Context) {
         const val HOME_URL = "https://chat.deepseek.com"
         private const val HOST = "chat.deepseek.com"
         private const val TAG = "DeepSeekWeb"
-        private const val POLL_INTERVAL_MS = 400L
+        private const val POLL_INTERVAL_MS = DeepSeekWebLogic.POLL_INTERVAL_MS
         /** Предохранитель на один вызов JS: колбэк evaluateJavascript может не прийти. */
-        private const val EVAL_TIMEOUT_MS = 12_000L
-        const val STABLE_MS = 2_500L
-        const val HARD_STABLE_MS = 6_000L
-        const val TIMEOUT_MS = 180_000L
+        private const val EVAL_TIMEOUT_MS = DeepSeekWebLogic.EVAL_TIMEOUT_MS
+        const val STABLE_MS = DeepSeekWebLogic.STABLE_MS
+        const val HARD_STABLE_MS = DeepSeekWebLogic.HARD_STABLE_MS
+        const val TIMEOUT_MS = DeepSeekWebLogic.ANSWER_TIMEOUT_MS
+        const val PAGE_READY_TEXT_LEN = DeepSeekWebLogic.PAGE_READY_TEXT_LEN
         const val MAX_OBSERVATION_CHARS = 6_000
         /** Инструменты, включённые по умолчанию: только чтение, без записи и Termux. */
         val DEFAULT_SAFE_TOOLS: Set<String> =
@@ -266,13 +270,9 @@ class DeepSeekWebController(private val appContext: Context) {
         }
     }
 
-    /** Диагностический лог в общий каталог: читается без root и adb. */
+    /** Диагностика пишется только в logcat приложения, без публичных файлов и URL. */
     private fun diag(msg: String) {
-        runCatching {
-            val f = java.io.File("/storage/emulated/0/Download/llmnotes_deepseek.log")
-            if (f.length() > 512_000L) f.delete()
-            f.appendText(System.currentTimeMillis().toString() + " " + msg + "\n")
-        }
+        Log.d(TAG, msg)
     }
 
     /** Расширенное состояние фоновой страницы: видно, что именно видит невидимый WebView. */
@@ -290,8 +290,7 @@ class DeepSeekWebController(private val appContext: Context) {
                 " draftLen=" + st.draftLen +
                 " sendReady=" + st.sendReady +
                 " vis=" + st.vis +
-                " textLen=" + st.textLen +
-                " url=" + st.url
+                " textLen=" + st.textLen
         )
     }
 
@@ -325,12 +324,13 @@ class DeepSeekWebController(private val appContext: Context) {
                 view: WebView,
                 request: WebResourceRequest
             ): Boolean {
-                val host = request.url.host ?: return false
-                val internal = host == HOST || host.endsWith(".deepseek.com") ||
-                    host.endsWith("google.com") || host.endsWith("gstatic.com") ||
-                    host.endsWith("cloudflare.com") || host.endsWith("awswaf.com")
-                if (internal) return false
-                openExternally(request.url.toString())
+                val url = request.url
+                // Fail closed: only http/https are allowed inside the WebView; any URL
+                // without a host is blocked instead of being loaded blindly.
+                val scheme = url.scheme?.lowercase(Locale.US)
+                if (scheme != "http" && scheme != "https") return true
+                if (DeepSeekWebLogic.isInternalHost(url.host)) return false
+                openExternally(url.toString())
                 return true
             }
 
@@ -414,8 +414,7 @@ class DeepSeekWebController(private val appContext: Context) {
     /** Вставляет исходный промпт в поле ввода веб-чата (если оно уже отрисовано). */
     suspend fun seedPrompt(web: WebView, prompt: String): Boolean {
         if (prompt.isBlank()) return false
-        val quoted = JSONObject.quote(prompt)
-        val js = SEED_INPUT_JS.trimIndent().replace("%s", quoted)
+        val js = DeepSeekWebLogic.buildSeedPromptScript(SEED_INPUT_JS, prompt)
         val res = evalJs(web, js)
         return res?.trim() == "true"
     }
@@ -436,35 +435,9 @@ class DeepSeekWebController(private val appContext: Context) {
     /** Итог отправки сообщения в веб-чат: причина отказа видна пользователю. */
     data class SubmitReport(val ok: Boolean, val reason: String = "")
 
-    private data class SubmitState(
-        val answers: Int,
-        val busy: Boolean,
-        val draftLen: Int,
-        val lastLen: Int = 0,
-        val sendReady: Boolean = false,
-        val vis: String = "",
-        val url: String = "",
-        val textLen: Int = 0
-    )
-
-    private suspend fun readSubmitState(web: WebView): SubmitState? {
-        val raw = evalJs(web, SUBMIT_CHECK_JS.trimIndent()) ?: return null
-        val json = raw.removeSurrounding("\"")
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-        return runCatching {
-            val o = JSONObject(json)
-            SubmitState(
-                answers = o.optInt("answers"),
-                busy = o.optBoolean("busy"),
-                draftLen = o.optInt("draftLen"),
-                lastLen = o.optInt("lastLen"),
-                sendReady = o.optBoolean("sendReady"),
-                vis = o.optString("vis"),
-                url = o.optString("url"),
-                textLen = o.optInt("textLen")
-            )
-        }.getOrNull()
+    private suspend fun readSubmitState(web: WebView): DeepSeekSubmitState? {
+        val raw = evalJs(web, SUBMIT_CHECK_JS.trimIndent())
+        return DeepSeekWebLogic.parseSubmitState(raw)
     }
 
     /**
@@ -483,7 +456,7 @@ class DeepSeekWebController(private val appContext: Context) {
             if (st != null) {
                 lastTextLen = st.textLen
                 lastUrl = st.url
-                if (st.textLen > 500 && isInputReady(web)) {
+                if (st.textLen > DeepSeekWebLogic.PAGE_READY_TEXT_LEN && isInputReady(web)) {
                     diag("ready: textLen=" + st.textLen + " sendReady=" + st.sendReady + " url=" + st.url)
                     return true
                 }
@@ -506,7 +479,11 @@ class DeepSeekWebController(private val appContext: Context) {
     // 60 с: в логах 1.4.15 отказы упирались в 35 с при ещё не отрисованной
     // странице (textLen 61-62). Теперь ждём готовность страницы ДО клика,
     // поэтому бюджет увеличен: до 25 с на отрисовку + запас на отправку.
-    suspend fun sendMessageChecked(web: WebView, text: String, timeoutMs: Long = 60_000L): SubmitReport {
+    suspend fun sendMessageChecked(
+        web: WebView,
+        text: String,
+        timeoutMs: Long = DeepSeekWebLogic.SEND_TIMEOUT_MS
+    ): SubmitReport {
         // Фаза 1: страница должна быть отрисована. Иначе клик уходит в пустой
         // каркас SPA, поле формально очищается, а запрос на сервер не уходит.
         val pageReady = awaitPageReady(web)
@@ -530,14 +507,8 @@ class DeepSeekWebController(private val appContext: Context) {
         diag("send: submit=" + submitted)
         // Разбираем код ДО ожидания: часть кодов означает, что нажимать было нечего.
         // Раньше любой клик давал "непустую строку" и превращался в общую отписку про VPN.
-        if (submitted.isEmpty()) {
-            return SubmitReport(false, "Кнопка отправки DeepSeek не найдена — страница не готова")
-        }
-        if (submitted == "no-input") {
-            return SubmitReport(false, "Поле ввода DeepSeek не найдено на странице")
-        }
-        if (submitted == "disabled") {
-            return SubmitReport(false, "Кнопка отправки DeepSeek заблокирована: текст не принят полем ввода")
+        DeepSeekWebLogic.submitFailureReason(submitted)?.let { reason ->
+            return SubmitReport(false, reason)
         }
         val startedAt = System.currentTimeMillis()
         // Доказательства того, что запрос реально ушёл. В логах 1.4.16 ВСЕ отправки
@@ -550,44 +521,34 @@ class DeepSeekWebController(private val appContext: Context) {
         var sawDraftClear = false
         var draftClearAt = 0L
         val baseState = readSubmitState(web)
-        val urlBefore = baseState?.url.orEmpty()
-        val lastLenBefore = baseState?.lastLen ?: 0
+        val baseline = DeepSeekSendBaseline(
+            answersBefore = before,
+            lastLenBefore = baseState?.lastLen ?: 0,
+            urlBefore = baseState?.url.orEmpty()
+        )
         while (System.currentTimeMillis() - startedAt < timeoutMs) {
             delay(500L)
             val st = readSubmitState(web) ?: continue
-            // 1. Появился новый блок ответа.
-            if (st.answers > before) return SubmitReport(true)
-            // 2. Виден индикатор генерации.
-            if (st.busy) return SubmitReport(true)
-            // 3. Текст последнего ответа изменился — идёт стриминг нового ответа.
-            if (st.lastLen != lastLenBefore) return SubmitReport(true)
-            if (st.draftLen == 0) {
-                if (!sawDraftClear) {
-                    sawDraftClear = true
-                    draftClearAt = System.currentTimeMillis()
-                }
-                // 4. Поле очистилось и адрес сменился — сервер создал новый чат.
-                if (urlBefore.isNotEmpty() && st.url != urlBefore) return SubmitReport(true)
+            val now = System.currentTimeMillis()
+            if (st.draftLen == 0 && !sawDraftClear) {
+                sawDraftClear = true
+                draftClearAt = now
             }
-            // 5. Мягкий выход: поле очистилось после нажатия реальной кнопки отправки,
-            //    но индикаторы молчат. Ответ дождётся waitForAnswer. Ложное «ok»
-            //    стоит одного ожидания, ложный отказ блокирует уже пришедший ответ.
-            if (sawDraftClear && System.currentTimeMillis() - draftClearAt > 8_000L) {
-                diag("send: OK по очистке поля submit=" + submitted)
-                return SubmitReport(true)
+            val elapsed = if (sawDraftClear) now - draftClearAt else null
+            when (val progress = DeepSeekWebLogic.sendProgress(baseline, st, elapsed)) {
+                is DeepSeekSendProgress.Delivered -> {
+                    diag("send: OK evidence=" + progress.evidence + " submit=" + submitted)
+                    return SubmitReport(true)
+                }
+                DeepSeekSendProgress.Pending -> Unit
             }
         }
         diag("send: FAIL submit=" + submitted + " sawDraftClear=" + sawDraftClear + " answersBefore=" + before)
         diagState(web, "send-FAIL")
-        val reason = when {
-            submitted == "enter" && !sawDraftClear ->
-                "Enter не отправил сообщение: поле ввода не очистилось. Откройте чат DeepSeek вручную и нажмите «Отправить»"
-            sawDraftClear ->
-                "Текст принят и поле очистилось, но ответ не начал генерироваться. Проверьте VPN и вход в аккаунт."
-            else ->
-                "Кнопка отправки нажата, но поле ввода не очистилось — DeepSeek не принял запрос. Проверьте VPN и вход в аккаунт."
-        }
-        return SubmitReport(false, reason)
+        return SubmitReport(
+            false,
+            DeepSeekWebLogic.sendFailureReason(submitted, sawDraftClear)
+        )
     }
 
     /** Вставляет текст, отправляет и проверяет, что запрос действительно ушёл. */
@@ -596,38 +557,23 @@ class DeepSeekWebController(private val appContext: Context) {
     /** Извлекает текст последнего ответа ассистента: три стратегии по очереди. */
     suspend fun readLastAnswer(web: WebView): String? {
         val raw = evalJs(web, EXTRACT_JS.trimIndent()) ?: return null
-        return raw
-            .removeSurrounding("\"")
-            .replace("\\n", "\n")
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-            .takeIf { it.isNotBlank() && it != "null" }
+        return DeepSeekWebLogic.decodeEvaluatedString(raw)
+            ?.takeIf { it.isNotBlank() && it != "null" }
     }
-
-
-    private data class WaitProbe(val text: String, val bodyLen: Int, val generating: Boolean)
 
     /** Единый опрос страницы в ожидании ответа (см. WAIT_PROBE_JS). */
     private suspend fun readWaitProbe(
         web: WebView,
         baseline: String,
         sentPrompt: String
-    ): WaitProbe? {
-        val script = WAIT_PROBE_JS.trimIndent()
-            .replace("__BASE__", JSONObject.quote(baseline.take(400)))
-            .replace("__SENT__", JSONObject.quote(sentPrompt.take(400)))
-        val raw = evalJs(web, script, 12_000L) ?: return null
-        val json = raw.removeSurrounding("\"")
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-        return runCatching {
-            val o = JSONObject(json)
-            WaitProbe(
-                text = o.optString("t"),
-                bodyLen = o.optInt("len"),
-                generating = o.optBoolean("gen")
-            )
-        }.getOrNull()
+    ): DeepSeekWaitProbe? {
+        val script = DeepSeekWebLogic.buildWaitProbeScript(
+            WAIT_PROBE_JS,
+            baseline,
+            sentPrompt
+        )
+        val raw = evalJs(web, script, EVAL_TIMEOUT_MS) ?: return null
+        return DeepSeekWebLogic.parseWaitProbe(raw)
     }
 
     /**
@@ -670,69 +616,35 @@ class DeepSeekWebController(private val appContext: Context) {
         val baseline = previousText.orEmpty()
         diag("wait: старт baselineLen=" + baseline.length)
         val startedAt = System.currentTimeMillis()
-        var lastText = ""
-        var lastChangeAt = System.currentTimeMillis()
-        var sawAnyText = false
-        var polls = 0
-
-        var baseBodyLen = 0
-        var grewAt = 0L
+        val tracker = DeepSeekWaitTracker(
+            baseline = baseline,
+            onProgress = onProgress
+        )
+        tracker.start(startedAt)
 
         while (System.currentTimeMillis() - startedAt < timeoutMs) {
             delay(POLL_INTERVAL_MS)
             // Один запрос к странице вместо двух: и текст, и длина body, и генерация.
             val probe = readWaitProbe(web, baseline, sentPrompt)
             val current = probe?.text.orEmpty()
-            if (probe != null && baseBodyLen <= 0) baseBodyLen = probe.bodyLen
-            val changed = current != lastText
-            if (changed) {
-                lastText = current
-                lastChangeAt = System.currentTimeMillis()
-                if (current.isNotBlank() && current != baseline) {
-                    sawAnyText = true
-                    onProgress(current)
-                }
-            }
-            // Запасной сигнал: страница заметно выросла — на ней появился текст ответа,
-            // даже если селекторы блоков не совпали с разметкой.
-            if (probe != null && baseBodyLen > 0 && probe.bodyLen - baseBodyLen > 120) {
-                if (grewAt == 0L) grewAt = System.currentTimeMillis()
-            } else {
-                grewAt = 0L
-            }
-            val generating = probe?.generating ?: false
-            polls++
-            if (polls % 10 == 0) diag(
-                "wait: polls=" + polls + " len=" + current.length +
+            val answer = tracker.onProbe(probe, System.currentTimeMillis())
+            if (tracker.polls % 10 == 0) diag(
+                "wait: polls=" + tracker.polls + " len=" + current.length +
                     " bodyLen=" + (probe?.bodyLen ?: -1) +
-                    " gen=" + generating + " sawAny=" + sawAnyText
+                    " gen=" + tracker.lastGenerating + " sawAny=" + (tracker.currentText.isNotEmpty())
             )
-            val stableFor = System.currentTimeMillis() - lastChangeAt
-            val grewFor = if (grewAt > 0L) System.currentTimeMillis() - grewAt else -1L
-            // Текст вырос по body, но блоки не распознаны: считаем, что ответ виден.
-            if (!sawAnyText && grewFor >= STABLE_MS && current.isNotBlank()) {
-                sawAnyText = true
-                lastChangeAt = System.currentTimeMillis()
-                onProgress(current)
-            }
-            // Готово, если текст отличается от исходного и стабилен достаточно долго
-            if (sawAnyText && stableFor >= STABLE_MS) {
-                // при явном индикаторе генерации ждём ещё, но не дольше остатка таймаута
-                if (generating) continue
-                diag("wait: готово по стабильности len=" + lastText.length)
-                return lastText
-            }
-            // Резервный выход: текст не менялся дольше жёсткого порога.
-            // ВАЖНО: не зависит от индикатора генерации. Кнопка Stop могла «залипнуть».
-            if (sawAnyText && stableFor >= HARD_STABLE_MS) {
-                diag("wait: выход по стабильности (gen=" + generating + ") len=" + lastText.length)
-                return lastText
+            if (answer != null) {
+                diag(
+                    "wait: готово len=" + answer.length +
+                        " gen=" + tracker.lastGenerating
+                )
+                return answer
             }
         }
-        val tail = lastText.takeIf { it.isNotBlank() && it != baseline }
-        diag("wait: ТАЙМАУТ len=" + lastText.length + " sawAny=" + sawAnyText)
+        val tail = tracker.timeoutTail()
+        diag("wait: ТАЙМАУТ len=" + tracker.currentText.length)
         diagState(web, "wait-TIMEOUT")
-        Log.w(TAG, "waitForAnswer: таймаут " + timeoutMs + " мс, получено " + (tail?.length ?: 0) + " символов, видели текст: " + sawAnyText)
+        Log.w(TAG, "waitForAnswer: таймаут " + timeoutMs + " мс, получено " + (tail?.length ?: 0) + " символов")
         return tail
     }
 
@@ -759,6 +671,9 @@ class DeepSeekWebController(private val appContext: Context) {
      * выполняет разрешённые и возвращает результат обратно в чат следующим сообщением.
      *
      * @param systemPrefix добавляется к первому сообщению (промпт агента / скиллы).
+     * @param confirmTool обязательная проверка подтверждения/разрешений перед КАЖДЫМ
+     * вызовом инструмента. По умолчанию запрещает выполнение (fail closed), чтобы
+     * веб-цикл не мог обойти AgentConfirmationMode/PermissionGate.
      */
     suspend fun runToolLoop(
         web: WebView,
@@ -767,7 +682,8 @@ class DeepSeekWebController(private val appContext: Context) {
         systemPrefix: String = "",
         isCancelled: () -> Boolean = { false },
         onStatus: (String) -> Unit = {},
-        onPartial: (String) -> Unit = {}
+        onPartial: (String) -> Unit = {},
+        confirmTool: suspend (AgentToolCall) -> Boolean = { false }
     ): ToolLoopOutcome {
         var callsUsed = 0
         var lastAnswer: String? = runCatching { readLastAnswer(web) }.getOrNull()
@@ -864,6 +780,19 @@ class DeepSeekWebController(private val appContext: Context) {
             for (call in batch) {
                 if (isCancelled()) break
                 callsUsed++
+                val approved = try {
+                    confirmTool(call)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                if (!approved) {
+                    observations.append("<tool_result tool=\"${call.tool}\" status=\"denied\">\n")
+                    observations.append("Операция отклонена пользователем или запрещена политикой подтверждений.")
+                    observations.append("\n</tool_result>\n")
+                    continue
+                }
                 onStatus("⚙️ Выполняется: ${call.tool}...")
                 val res = runCatching { AgentTools.execute(appContext, call) }.getOrNull()
                 val ok = res?.ok == true

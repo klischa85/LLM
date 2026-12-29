@@ -44,6 +44,9 @@ class PermissionGateTest {
         assertTrue(PermissionGate.isDangerousTermuxCommand("rm -rf /"))
         assertTrue(PermissionGate.isDangerousTermuxCommand("rm -rf /sdcard/*"))
         assertTrue(PermissionGate.isDangerousTermuxCommand("dd if=/dev/zero of=/dev/sda"))
-        assertFalse(PermissionGate.isDangerousTermuxCommand("rm -rf /tmp/notes"))
+        assertTrue(PermissionGate.isDangerousTermuxCommand("rm -rf /tmp/notes"))
+        assertTrue(PermissionGate.isDangerousTermuxCommand("rm\${IFS}-rf\${IFS}/"))
+        assertFalse(PermissionGate.isDangerousTermuxCommand("ls -la /tmp/notes"))
+        assertFalse(PermissionGate.isDangerousTermuxCommand("echo hello"))
     }
 }
