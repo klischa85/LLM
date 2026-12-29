@@ -151,6 +151,9 @@ android {
             "UnusedAttribute",
             "SelectedPhotoAccess",
             "ObsoleteSdkInt",
+            // targetSdk 34 is intentional for AGP 8.4.2/Android 14 compatibility;
+            // newer CI SDK platforms would otherwise flag it as outdated on every build.
+            "OldTargetApi",
             "SmallSp",
             "ScopedStorage",
             "HardwareIds",
